@@ -43,6 +43,8 @@ SophonDownloads/
         └── <manifest>
 ```
 
+- Use a dedicated tool such as [Kitsune-Sophon-Patcher](https://github.com/GesthosNetwork/Kitsune-Sophon-Patcher) to extract the chunk files.
+
 ## Disclaimer
 
 This project is an independent open-source tool.  
