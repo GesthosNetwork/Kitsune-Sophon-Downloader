@@ -130,9 +130,6 @@ public partial class MainWindow : Window
         if (previous is null || !string.Equals(previous.FontFamily, settings.FontFamily, StringComparison.OrdinalIgnoreCase))
             Logger.Debug("Font changed.");
 
-        if (previous is null || previous.UseAria2c != settings.UseAria2c)
-            Logger.Debug($"Aria2c changed to {(settings.UseAria2c ? "Enabled" : "Disabled")}.");
-
         if (previous is null || !string.Equals(previous.DownloadMode, settings.DownloadMode, StringComparison.OrdinalIgnoreCase))
             Logger.Debug($"Download mode changed to {settings.DownloadMode}.");
 
@@ -154,8 +151,6 @@ public partial class MainWindow : Window
         if (previous is null || previous.ProxyPort != settings.ProxyPort)
             Logger.Debug($"Proxy port changed to \"{settings.ProxyPort}\".");
 
-        if (previous is null || !string.Equals(previous.Dns, settings.Dns, StringComparison.Ordinal))
-            Logger.Debug($"DNS server changed to \"{settings.Dns}\".");
 
         if (previous is null || !string.Equals(previous.BackgroundImagePath, settings.BackgroundImagePath, StringComparison.Ordinal))
             Logger.Debug($"Background image {(string.IsNullOrWhiteSpace(settings.BackgroundImagePath) ? "cleared" : "changed")}.");
@@ -423,12 +418,10 @@ public partial class MainWindow : Window
 
         try { _sophonDownloadService.Dispose(); } catch {}
         try { _connectivityClient.Dispose(); } catch {}
-        try { KillAria2Processes(); } catch {}
 
         Environment.Exit(0);
     }
 
-    private static void KillAria2Processes() => Aria2c.KillAllProcesses();
 
     private static void CancelDispose(ref CancellationTokenSource? cts)
     {

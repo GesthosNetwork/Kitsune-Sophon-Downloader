@@ -24,6 +24,7 @@ public sealed class ChunkDownloadProgress
 public sealed class ChunkDownloader : IDisposable
 {
     private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> ChunkPathLocks = new(StringComparer.OrdinalIgnoreCase);
     private const int MaxRetryCount = 3;
     private const int BufferSize = 1024 * 1024;
 
@@ -42,9 +43,6 @@ public sealed class ChunkDownloader : IDisposable
     private TaskCompletionSource<bool> _resumeSignal = CreateCompletedSignal();
     private readonly ConcurrentDictionary<string, byte> _activeChunks = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long> _partialChunkBytes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, long> _aria2ChunkBytes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, long> _aria2ChunkSpeeds = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, Aria2c> _aria2Downloads = new(StringComparer.OrdinalIgnoreCase);
 
     private bool _isPaused;
     private bool _disposed;
@@ -52,6 +50,7 @@ public sealed class ChunkDownloader : IDisposable
     private ChunkStore? _chunkStore;
     private int _totalChunks;
     private int _completedChunks;
+    private int _downloadConcurrency = 1;
     private long _totalBytes;
     private long _downloadedBytes;
     private long _cachedBytes;
@@ -95,15 +94,6 @@ public sealed class ChunkDownloader : IDisposable
             }
         }
 
-        if (paused)
-        {
-            foreach (Aria2c aria2c in _aria2Downloads.Values)
-            {
-                try { aria2c.Pause(); }
-                catch (Exception ex) { Logger.Warn(ex, "Unable to pause aria2c process."); }
-            }
-        }
-
         PublishAggregateProgress(paused ? "Download paused." : "Download resumed.", true);
     }
 
@@ -116,12 +106,6 @@ public sealed class ChunkDownloader : IDisposable
 
         try { _cancellationTokenSource.Cancel(); }
         catch {}
-
-        foreach (Aria2c aria2c in _aria2Downloads.Values)
-        {
-            try { aria2c.Cancel(); }
-            catch {}
-        }
 
         lock (_pauseLock)
             _resumeSignal.TrySetResult(true);
@@ -138,11 +122,13 @@ public sealed class ChunkDownloader : IDisposable
 
         AppSettings settings = AppSettingsStore.Load();
         int requestedConcurrency = maxConcurrency ?? settings.Threads;
+        int connectionBudget = Math.Clamp(settings.MaxHttpHandle, 1, 256);
         int downloadConcurrency = string.Equals(settings.DownloadMode, "Sequential", StringComparison.OrdinalIgnoreCase)
             ? 1
-            : Math.Clamp(requestedConcurrency, 1, 64);
+            : Math.Clamp(Math.Min(requestedConcurrency, connectionBudget), 1, 64);
+        _downloadConcurrency = downloadConcurrency;
 
-        Logger.Info($"Download concurrency: {downloadConcurrency} workers (logical processors: {Environment.ProcessorCount}).");
+        Logger.Info($"Download concurrency: {downloadConcurrency} workers, connection budget: {connectionBudget} (logical processors: {Environment.ProcessorCount}).");
 
         CancellationToken cancellationToken = _cancellationTokenSource.Token;
         cancellationToken.ThrowIfCancellationRequested();
@@ -161,8 +147,6 @@ public sealed class ChunkDownloader : IDisposable
 
         _activeChunks.Clear();
         _partialChunkBytes.Clear();
-        _aria2ChunkBytes.Clear();
-        _aria2ChunkSpeeds.Clear();
 
         if (_totalChunks == 0)
         {
@@ -282,18 +266,6 @@ public sealed class ChunkDownloader : IDisposable
             Logger.Info("Chunk download cancelled.");
             DownloadCancelledCallback?.Invoke();
         }
-        finally
-        {
-            foreach (Aria2c aria2c in _aria2Downloads.Values)
-            {
-                try { aria2c.Cancel(); }
-                catch {}
-            }
-
-            _aria2Downloads.Clear();
-            _aria2ChunkBytes.Clear();
-            _aria2ChunkSpeeds.Clear();
-        }
     }
 
     private void PublishCacheScanProgress(int scannedChunks)
@@ -345,11 +317,6 @@ public sealed class ChunkDownloader : IDisposable
                 PublishAggregateProgress("Downloading chunks...", false);
                 return;
             }
-            catch (Aria2PausedException)
-            {
-                await WaitIfPausedAsync(cancellationToken);
-                continue;
-            }
             catch (OperationCanceledException)
             {
                 throw;
@@ -359,8 +326,6 @@ public sealed class ChunkDownloader : IDisposable
                 Logger.Warn(ex, $"Invalid data for chunk {chunk.Id}. Restarting.");
                 RemovePartialChunk(chunk.Id);
                 TryDeleteFile(_chunkStore.GetChunkPath(chunk.Id) + ".tmp");
-                _aria2ChunkBytes.TryRemove(chunk.Id, out _);
-                _aria2ChunkSpeeds.TryRemove(chunk.Id, out _);
                 lastException = ex;
                 attempt++;
             }
@@ -383,120 +348,37 @@ public sealed class ChunkDownloader : IDisposable
         throw new InvalidOperationException($"Failed to download chunk '{chunk.Id}' after {MaxRetryCount} attempts.", lastException);
     }
 
-    private async Task DownloadChunkAttemptAsync(SophonChunk chunk, string url, CancellationToken cancellationToken)
+    private Task DownloadChunkAttemptAsync(SophonChunk chunk, string url, CancellationToken cancellationToken) =>
+        DownloadChunkWithHttpAsync(chunk, url, cancellationToken);
+
+    private async Task DownloadChunkWithHttpAsync(SophonChunk chunk, string url, CancellationToken cancellationToken)
     {
         if (_chunkStore == null)
             throw new InvalidOperationException("Chunk store has not been initialized.");
-
-        if (AppSettingsStore.Load().UseAria2c)
-        {
-            await DownloadChunkWithAria2cAsync(chunk, url, cancellationToken);
-            return;
-        }
-
-        await DownloadChunkWithHttpAsync(chunk, url, cancellationToken);
-    }
-
-    private async Task DownloadChunkWithAria2cAsync(SophonChunk chunk, string url, CancellationToken cancellationToken)
-    {
-        if (_chunkStore == null)
-            throw new InvalidOperationException("Chunk store has not been initialized.");
-
-        cancellationToken.ThrowIfCancellationRequested();
-        await WaitIfPausedAsync(cancellationToken);
 
         string destinationPath = _chunkStore.GetChunkPath(chunk.Id);
-        string temporaryPath = destinationPath + ".tmp";
-        string? directory = Path.GetDirectoryName(destinationPath);
-
-        if (!string.IsNullOrWhiteSpace(directory))
-            Directory.CreateDirectory(directory);
-
-        long existingBytes = File.Exists(temporaryPath) ? new FileInfo(temporaryPath).Length : 0;
-        if (existingBytes <= 0 || existingBytes > chunk.CompressedSize)
-        {
-            TryDeleteFile(temporaryPath);
-            existingBytes = 0;
-        }
-
-        if (existingBytes == chunk.CompressedSize && await ValidateTemporaryChunkAsync(chunk, temporaryPath, cancellationToken))
-        {
-            File.Move(temporaryPath, destinationPath, true);
-            return;
-        }
-
-        _partialChunkBytes[chunk.Id] = existingBytes;
-        _aria2ChunkBytes[chunk.Id] = existingBytes;
-        _aria2ChunkSpeeds[chunk.Id] = 0;
-        _activeChunks.TryAdd(chunk.Id, 0);
-
-        var aria2c = new Aria2c();
-        _aria2Downloads[chunk.Id] = aria2c;
-
+        string lockKey = Path.GetFullPath(destinationPath);
+        SemaphoreSlim pathLock = ChunkPathLocks.GetOrAdd(lockKey, _ => new SemaphoreSlim(1, 1));
+        await pathLock.WaitAsync(cancellationToken);
         try
         {
-            int exitCode = await aria2c.RunAsync(
-                url, directory ?? _chunkStore.ChunkDirectory,
-                Path.GetFileName(temporaryPath),
-                existingBytes, null, info =>
-                {
-                    long previousBytes = _aria2ChunkBytes.GetValueOrDefault(chunk.Id);
-                    // Keep the last known byte count when aria2c emits a speed/ETA-only update.
-                    // Also prevent a partial progress update from moving the counter backwards.
-                    long currentBytes = Math.Max(previousBytes, info.BytesReceived ?? previousBytes);
-                    long delta = currentBytes - previousBytes;
-                    if (delta > 0) Interlocked.Add(ref _downloadedBytes, delta);
-
-                    _aria2ChunkBytes[chunk.Id] = currentBytes;
-                    _partialChunkBytes[chunk.Id] = currentBytes;
-                    _aria2ChunkSpeeds[chunk.Id] = Math.Max(0, info.SpeedBytesPerSecond ?? 0);
-                    PublishAria2Progress();
-                },
-                cancellationToken,
-                Math.Clamp(AppSettingsStore.Load().MaxHttpHandle, 1, 256),
-                Math.Clamp(AppSettingsStore.Load().Threads, 1, 64),
-                GetPerWorkerSpeedLimitBytesPerSecond(),
-                AppSettingsStore.Load().LogLevel,
-                AppSettingsStore.Load().Dns,
-                AppSettingsStore.Load().ProxyMode,
-                AppSettingsStore.Load().ProxyHost,
-                AppSettingsStore.Load().ProxyPort);
-
-            _aria2ChunkSpeeds[chunk.Id] = 0;
-            PublishAria2Progress();
-
-            if (exitCode != 0)
+            if (_chunkStore.HasChunk(chunk.Id, chunk.CompressedSize))
             {
-                if (_isPaused) throw new Aria2PausedException();
-                throw new Aria2cDownloadException(exitCode, $"aria2c failed to download chunk '{chunk.Id}'. Exit code: {exitCode}.");
+                Interlocked.Increment(ref _completedChunks);
+                Interlocked.Add(ref _cachedBytes, chunk.CompressedSize);
+                PublishAggregateProgress("Downloading chunks...", false);
+                return;
             }
 
-            cancellationToken.ThrowIfCancellationRequested();
-            await ValidateAndCommitChunkAsync(chunk, temporaryPath, destinationPath, cancellationToken, "aria2c");
-            TryDeleteFile(temporaryPath + ".aria2");
-        }
-        catch (OperationCanceledException)
-        {
-            if (_deleteTemporaryFilesOnCancel)
-            {
-                RemovePartialChunk(chunk.Id);
-                TryDeleteFile(temporaryPath);
-            }
-            throw;
-        }
-        catch (Aria2PausedException)
-        {
-            throw;
+            await DownloadChunkWithHttpCoreAsync(chunk, url, cancellationToken);
         }
         finally
         {
-            _aria2ChunkSpeeds.TryRemove(chunk.Id, out _);
-            _aria2Downloads.TryRemove(chunk.Id, out _);
-            _activeChunks.TryRemove(chunk.Id, out _);
+            pathLock.Release();
         }
     }
 
-    private async Task DownloadChunkWithHttpAsync(SophonChunk chunk, string url, CancellationToken cancellationToken)
+    private async Task DownloadChunkWithHttpCoreAsync(SophonChunk chunk, string url, CancellationToken cancellationToken)
     {
         if (_chunkStore == null)
             throw new InvalidOperationException("Chunk store has not been initialized.");
@@ -558,48 +440,50 @@ public sealed class ChunkDownloader : IDisposable
             long lastBytes = downloaded;
 
             await using Stream input = await response.Content.ReadAsStreamAsync(cancellationToken);
-            await using var output = new FileStream(
+            await using (var output = new FileStream(
                 temporaryPath, resumeAccepted ? FileMode.Append : FileMode.Create,
                 FileAccess.Write, FileShare.None, BufferSize,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
-
-            byte[] buffer = new byte[BufferSize];
-            while (true)
+                FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                await WaitIfPausedAsync(cancellationToken);
-
-                int read = await input.ReadAsync(buffer, cancellationToken);
-                if (read == 0) break;
-
-                await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                downloaded += read;
-
-                long speedLimit = GetPerWorkerSpeedLimitBytesPerSecond();
-                if (speedLimit > 0)
+                byte[] buffer = new byte[BufferSize];
+                while (true)
                 {
-                    double targetSeconds = (downloaded - existingBytes) / (double)speedLimit;
-                    double actualSeconds = (DateTime.UtcNow - lastSample).TotalSeconds;
-                    double delaySeconds = targetSeconds - actualSeconds;
-                    if (delaySeconds > 0)
-                        await Task.Delay(TimeSpan.FromSeconds(Math.Min(delaySeconds, 5)), cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await WaitIfPausedAsync(cancellationToken);
+
+                    int read = await input.ReadAsync(buffer, cancellationToken);
+                    if (read == 0) break;
+
+                    await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                    downloaded += read;
+
+                    long speedLimit = GetPerWorkerSpeedLimitBytesPerSecond();
+                    if (speedLimit > 0)
+                    {
+                        double targetSeconds = (downloaded - existingBytes) / (double)speedLimit;
+                        double actualSeconds = (DateTime.UtcNow - lastSample).TotalSeconds;
+                        double delaySeconds = targetSeconds - actualSeconds;
+                        if (delaySeconds > 0)
+                            await Task.Delay(TimeSpan.FromSeconds(Math.Min(delaySeconds, 5)), cancellationToken);
+                    }
+
+                    _partialChunkBytes[chunk.Id] = downloaded;
+                    Interlocked.Add(ref _downloadedBytes, read);
+
+                    DateTime now = DateTime.UtcNow;
+                    double elapsed = (now - lastSample).TotalSeconds;
+                    if (elapsed >= 0.25)
+                    {
+                        double speed = (downloaded - lastBytes) / elapsed;
+                        PublishAggregateProgress($"Downloading chunks ({Utility.FormatSpeed(Math.Max(0, speed))})...", false);
+                        lastSample = now;
+                        lastBytes = downloaded;
+                    }
                 }
 
-                _partialChunkBytes[chunk.Id] = downloaded;
-                Interlocked.Add(ref _downloadedBytes, read);
-
-                DateTime now = DateTime.UtcNow;
-                double elapsed = (now - lastSample).TotalSeconds;
-                if (elapsed >= 0.25)
-                {
-                    double speed = (downloaded - lastBytes) / elapsed;
-                    PublishAggregateProgress($"Downloading chunks ({Utility.FormatSpeed(Math.Max(0, speed))})...", false);
-                    lastSample = now;
-                    lastBytes = downloaded;
-                }
+                await output.FlushAsync(cancellationToken);
             }
 
-            await output.FlushAsync(cancellationToken);
             await ValidateAndCommitChunkAsync(chunk, temporaryPath, destinationPath, cancellationToken, "HTTP");
         }
         catch (OperationCanceledException)
@@ -624,9 +508,7 @@ public sealed class ChunkDownloader : IDisposable
         if (total <= 0)
             return 0;
 
-        int workers = string.Equals(settings.DownloadMode, "Sequential", StringComparison.OrdinalIgnoreCase)
-            ? 1 : Math.Clamp(settings.Threads, 1, 64);
-        return Math.Max(1, total / workers);
+        return Math.Max(1, total / Math.Max(1, _downloadConcurrency));
     }
 
     private async Task ValidateAndCommitChunkAsync(
@@ -659,11 +541,7 @@ public sealed class ChunkDownloader : IDisposable
 
         File.Move(temporaryPath, destinationPath, true);
         RemovePartialChunk(chunk.Id);
-        _aria2ChunkBytes.TryRemove(chunk.Id, out _);
-        _aria2ChunkSpeeds.TryRemove(chunk.Id, out _);
     }
-
-    private void PublishAria2Progress() => PublishAggregateProgress("Downloading chunks...", false);
 
     private void PublishAggregateProgress(string status, bool force)
     {
@@ -742,7 +620,6 @@ public sealed class ChunkDownloader : IDisposable
     private void RemovePartialChunk(string chunkId)
     {
         _partialChunkBytes.TryRemove(chunkId, out _);
-        _aria2ChunkSpeeds.TryRemove(chunkId, out _);
     }
 
     private async Task WaitIfPausedAsync(CancellationToken cancellationToken)
@@ -820,16 +697,7 @@ public sealed class ChunkDownloader : IDisposable
         try { _cancellationTokenSource.Cancel(); }
         catch {}
 
-        foreach (Aria2c aria2c in _aria2Downloads.Values)
-        {
-            try { aria2c.Cancel(); }
-            catch {}
-        }
-
-        _aria2Downloads.Clear();
         try { _http.Dispose(); } catch {}
-        _aria2ChunkBytes.Clear();
-        _aria2ChunkSpeeds.Clear();
 
         lock (_pauseLock)
             _resumeSignal.TrySetResult(true);
@@ -838,7 +706,6 @@ public sealed class ChunkDownloader : IDisposable
         catch {}
     }
 
-    private sealed class Aria2PausedException : Exception {}
     private sealed class ChunkValidationException : Exception
     {
         public ChunkValidationException(string message) : base(message) {}

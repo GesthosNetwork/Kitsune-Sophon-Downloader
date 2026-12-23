@@ -126,6 +126,7 @@ public sealed class SophonDownloadService : IDisposable
         var allFiles = new List<SophonChunkFile>();
         var fileManifest = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var manifestFiles = new List<SophonManifestArtifact>();
+        var patchArtifacts = new List<SophonPatchArtifact>();
         var contentFilePaths = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         var loadedContent = new List<SophonContentOption>();
         var unavailableCategories = new List<string>();
@@ -174,12 +175,22 @@ public sealed class SophonDownloadService : IDisposable
                     string outputFile = BuildPatchArtifactPath(patchFile.File, patch.OriginalFileName);
                     categoryPaths.Add(outputFile);
 
+                    patchArtifacts.Add(new SophonPatchArtifact
+                    {
+                        TargetFile = patchFile.File,
+                        OutputFile = outputFile,
+                        IsNewFile = string.IsNullOrWhiteSpace(patch.OriginalFileName),
+                        TargetSize = patchFile.Size,
+                        TargetMd5 = patchFile.Md5 ?? string.Empty,
+                        Patch = patch
+                    });
+
                     var artifact = new SophonChunkFile
                     {
                         File = outputFile,
                         IsFolder = false,
-                        Size = patch.PatchFileSize,
-                        Md5 = patch.PatchFileMd5
+                        Size = patch.PatchLength,
+                        Md5 = string.Empty
                     };
 
                     artifact.Chunks.Add(new SophonChunk
@@ -187,9 +198,9 @@ public sealed class SophonDownloadService : IDisposable
                         Id = patch.Id,
                         CompressedSize = patch.PatchFileSize,
                         CompressedMd5 = patch.PatchFileMd5 ?? string.Empty,
-                        UncompressedSize = patch.PatchFileSize,
-                        UncompressedMd5 = patch.PatchFileMd5 ?? string.Empty,
-                        Offset = patch.PatchOffset
+                        UncompressedSize = patch.PatchLength,
+                        UncompressedMd5 = string.Empty,
+                        Offset = 0
                     });
 
                     allFiles.Add(artifact);
@@ -288,6 +299,7 @@ public sealed class SophonDownloadService : IDisposable
             FileManifest = fileManifest,
             SelectedContent = loadedContent,
             ManifestFiles = manifestFiles,
+            PatchArtifacts = patchArtifacts,
             ContentFilePaths = contentFilePaths,
             IsPatch = true,
             IsLdiffPatch = true,

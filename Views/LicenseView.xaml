@@ -70,11 +70,6 @@
                                FontSize="11"
                                TextWrapping="Wrap"
                                Margin="0,0,0,18">
-                        <Hyperlink NavigateUri="https://github.com/aria2/aria2"
-                                   RequestNavigate="Hyperlink_RequestNavigate">aria2</Hyperlink>
-                        <Run Text=" 1.37.0 — GPL-2.0-or-later. Upstream aria2 component."/>
-                        <LineBreak/>
-
                         <Hyperlink NavigateUri="https://github.com/protobuf-net/protobuf-net"
                                    RequestNavigate="Hyperlink_RequestNavigate">protobuf-net</Hyperlink>
                         <Run Text=" and "/>

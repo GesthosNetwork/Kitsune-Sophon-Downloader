@@ -29,7 +29,7 @@ public partial class SettingsView : UserControl
         _isLoadingSettings = true;
         LoadSettings();
         _isLoadingSettings = false;
-        UpdateNetworkControlState();
+        UpdateProxyControlState();
     }
 
     public AppSettings CurrentSettings => new()
@@ -38,7 +38,6 @@ public partial class SettingsView : UserControl
         ThemeMode = (ThemeModeComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Light",
         CustomAccentHex = string.IsNullOrWhiteSpace(CustomAccentHexTextBox.Text) ? "#FF7A00" : CustomAccentHexTextBox.Text.Trim(),
         FontFamily = (FontFamilyComboBox.SelectedItem as FontFamily)?.Source ?? "Segoe UI Variable",
-        UseAria2c = UseAria2cCheckBox.IsChecked == true,
         DownloadMode = (DownloadModeComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Parallel",
         MaxConcurrentDownloads = ParseInt(MaxConcurrentDownloadsTextBox.Text, ConcurrencyDefaults.DefaultMaxConcurrentDownloads, 1, 8),
         Threads = ParseInt(ThreadsTextBox.Text, ConcurrencyDefaults.Threads, 1, 64),
@@ -47,7 +46,6 @@ public partial class SettingsView : UserControl
         ProxyMode = (ProxyModeComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "System",
         ProxyHost = ProxyHostTextBox.Text.Trim(),
         ProxyPort = ParseInt(ProxyPortTextBox.Text, 8080, 1, 65535),
-        Dns = DnsTextBox.Text.Trim(),
         BackgroundImagePath = BackgroundImageTextBox.Text.Trim(),
         ShowConsole = ShowConsoleCheckBox.IsChecked == true,
         LogLevel = (LogLevelComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Debug"
@@ -64,7 +62,6 @@ public partial class SettingsView : UserControl
         UpdateCustomAccentPanel();
 
         SelectFontFamily(settings.FontFamily);
-        UseAria2cCheckBox.IsChecked = settings.UseAria2c;
         SelectItem(DownloadModeComboBox, settings.DownloadMode, "Parallel");
 
         MaxConcurrentDownloadsTextBox.Text = settings.MaxConcurrentDownloads.ToString();
@@ -79,7 +76,6 @@ public partial class SettingsView : UserControl
         SelectItem(ProxyModeComboBox, settings.ProxyMode, "System");
         ProxyHostTextBox.Text = settings.ProxyHost;
         ProxyPortTextBox.Text = settings.ProxyPort.ToString();
-        DnsTextBox.Text = settings.Dns;
 
         try
         {
@@ -248,7 +244,7 @@ public partial class SettingsView : UserControl
             AppSettings settings = CurrentSettings;
             AppSettingsStore.Save(settings);
             SettingsChanged?.Invoke(settings);
-            UpdateNetworkControlState();
+            UpdateProxyControlState();
         }
         catch (Exception ex)
         {
@@ -342,14 +338,6 @@ public partial class SettingsView : UserControl
         ApplyThemeImmediately("Background cleared");
     }
 
-    private void UseAria2cCheckBox_Changed(
-        object sender, RoutedEventArgs e)
-    {
-        UpdateNetworkControlState();
-        if (!_isLoadingSettings && IsLoaded)
-            SaveCurrentSettings();
-    }
-
     private void DownloadModeComboBox_SelectionChanged(
         object sender, SelectionChangedEventArgs e)
     {
@@ -360,7 +348,7 @@ public partial class SettingsView : UserControl
     private void ProxyModeComboBox_SelectionChanged(
         object sender, SelectionChangedEventArgs e)
     {
-        UpdateNetworkControlState();
+        UpdateProxyControlState();
         if (!_isLoadingSettings && IsLoaded)
             SaveCurrentSettings();
     }
@@ -385,22 +373,17 @@ public partial class SettingsView : UserControl
         QueueAutoSave();
     }
 
-    private void UpdateNetworkControlState()
+    private void UpdateProxyControlState()
     {
-        if (ProxyModeComboBox is null || DnsTextBox is null)
-        {
+        if (ProxyModeComboBox is null)
             return;
-        }
 
-        bool ariaEnabled = UseAria2cCheckBox.IsChecked == true;
         bool customProxy = string.Equals(
             (ProxyModeComboBox.SelectedItem as ComboBoxItem)
-                ?.Content ?.ToString(), "Custom", StringComparison.OrdinalIgnoreCase);
+                ?.Content?.ToString(), "Custom", StringComparison.OrdinalIgnoreCase);
 
         ProxyHostTextBox.IsEnabled = customProxy;
         ProxyPortTextBox.IsEnabled = customProxy;
-        DnsTextBox.IsEnabled = ariaEnabled;
-        LogLevelComboBox.IsEnabled = true;
     }
 
     private static void SelectItem(ComboBox comboBox, string value, string fallback)

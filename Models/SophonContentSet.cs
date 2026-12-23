@@ -13,6 +13,7 @@ public sealed class SophonContentSet
     public Dictionary<string, List<string>> ContentFilePaths { get; init; } =
         new(StringComparer.OrdinalIgnoreCase);
     public List<SophonManifestArtifact> ManifestFiles { get; init; } = [];
+    public List<SophonPatchArtifact> PatchArtifacts { get; init; } = [];
     public bool IsPatch { get; init; }
     public bool IsLdiffPatch { get; init; }
     public string? PatchFromVersion { get; init; }

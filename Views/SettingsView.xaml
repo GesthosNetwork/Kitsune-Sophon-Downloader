@@ -510,47 +510,15 @@
             <Border Style="{StaticResource CardStyle}">
                 <StackPanel>
 
-                    <TextBlock Text="Download Engine"
+                    <TextBlock Text="Download Settings"
                                Foreground="{DynamicResource TextBrush}"
                                FontSize="16"
                                FontWeight="SemiBold"/>
 
-                    <TextBlock Text="Downloader engine and concurrency controls."
+                    <TextBlock Text="Download mode and concurrency controls."
                                Foreground="{DynamicResource MutedBrush}"
                                FontSize="11"
                                Margin="0,4,0,18"/>
-
-                    <Grid>
-
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="220"/>
-                        </Grid.ColumnDefinitions>
-
-                        <StackPanel>
-
-                            <TextBlock Text="Download engine"
-                                       Foreground="{DynamicResource TextBrush}"
-                                       FontSize="12"/>
-
-                            <TextBlock Text="Aria2c is faster for multi-connection downloads; turn it off to use the built-in HTTP engine."
-                                       Foreground="{DynamicResource MutedBrush}"
-                                       FontSize="10"
-                                       Margin="0,4,0,0"
-                                       TextWrapping="Wrap"/>
-                        </StackPanel>
-
-                        <CheckBox x:Name="UseAria2cCheckBox"
-                                  Grid.Column="1"
-                                  IsChecked="True"
-                                  HorizontalAlignment="Left"
-                                  VerticalAlignment="Center"
-                                  Content="Use Aria2c"
-                                  Foreground="{DynamicResource TextBrush}"
-                                  Checked="UseAria2cCheckBox_Changed"
-                                  Unchecked="UseAria2cCheckBox_Changed"/>
-
-                    </Grid>
 
                     <Grid Margin="0,16,0,0">
 
@@ -711,7 +679,7 @@
                                FontSize="16"
                                FontWeight="SemiBold"/>
 
-                    <TextBlock Text="Connection, proxy and DNS preferences."
+                    <TextBlock Text="Connection and proxy preferences."
                                Foreground="{DynamicResource MutedBrush}"
                                FontSize="11"
                                Margin="0,4,0,18"/>
@@ -780,35 +748,6 @@
 
                     </Grid>
 
-                    <Grid Margin="0,16,0,0">
-
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="220"/>
-                        </Grid.ColumnDefinitions>
-
-                        <StackPanel>
-
-                            <TextBlock Text="DNS server"
-                                       Foreground="{DynamicResource TextBrush}"
-                                       FontSize="12"/>
-
-                            <TextBlock Text="Optional custom DNS for Aria2c. Leave empty to use the normal system resolver."
-                                       Foreground="{DynamicResource MutedBrush}"
-                                       FontSize="10"
-                                       Margin="0,4,0,0"
-                                       TextWrapping="Wrap"/>
-
-                        </StackPanel>
-
-                        <TextBox x:Name="DnsTextBox"
-                                 Grid.Column="1"
-                                 Style="{StaticResource InputStyle}"
-                                 TextChanged="AutoSaveTextBox_TextChanged"
-                                 ToolTip="Example: 1.1.1.1 or 1.1.1.1,8.8.8.8"/>
-
-                    </Grid>
-
                 </StackPanel>
             </Border>
 
@@ -856,6 +795,8 @@
                                   Foreground="{DynamicResource TextBrush}"/>
 
                     </Grid>
+
+
 
                     <Grid Margin="0,16,0,0">
 

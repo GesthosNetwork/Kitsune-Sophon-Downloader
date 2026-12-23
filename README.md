@@ -29,21 +29,35 @@ The selected **Download Root** is used as the parent directory. Every selected S
 ```
 SophonDownloads/
 └── Genshin Impact/
-    ├── game_7.2.0_ldiff/
+    ├── game_7.3.0_ldiff/
     │   ├── ldiff/
     │   └── <manifest>
-    ├── audio_en-us_7.2.0_ldiff/
+    ├── audio_en-us_7.3.0_ldiff/
     │   ├── ldiff/
     │   └── <manifest>
-    ├── game_7.1.0_7.2.0_ldiff/
+    ├── game_7.2.0_7.3.0_ldiff/
     │   ├── ldiff/
     │   └── <manifest>
-    └── audio_en-us_7.1.0_7.2.0_ldiff/
+    └── audio_en-us_7.2.0_7.3.0_ldiff/
         ├── ldiff/
         └── <manifest>
 ```
 
-- Use a dedicated tool such as [Kitsune-Sophon-Patcher](https://github.com/GesthosNetwork/Kitsune-Sophon-Patcher) to extract the chunk files.
+
+## Changelog
+
+### v3.0.5
+
+- Improved the native download engine and download performance.
+- Improved download progress, ETA calculation, and queue restoration.
+- Removed obsolete Aria2c components and related settings.
+- Added Sophon extraction directly to the Download Queue.
+- Added support for standard Sophon chunks and LDiff extraction.
+- Added extraction PAUSE and CANCEL controls.
+- Added an option to delete chunk files after successful extraction.
+- Improved offline extraction and progress restoration.
+- Fixed various download, queue, and extraction issues.
+
 
 ## Disclaimer
 

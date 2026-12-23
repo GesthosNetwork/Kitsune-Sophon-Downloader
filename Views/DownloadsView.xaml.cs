@@ -1,5 +1,6 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using KitsuneSophonDownloader.Models;
+using KitsuneSophonDownloader.Core;
 using KitsuneSophonDownloader.Services;
 using KitsuneSophonDownloader.Utilities;
 
@@ -71,15 +72,13 @@ public partial class DownloadsView : UserControl
             item.CancelRequested = true;
             try { item.CancellationSource?.Cancel(); } catch {}
             try { item.SophonOperationCancellationSource?.Cancel(); } catch {}
+            try { item.SophonExtractionCancellationSource?.Cancel(); } catch {}
             try { item.LegacyService?.Cancel(); } catch {}
             try { item.LegacyExplorerService?.Cancel(); } catch {}
             try { item.SophonService?.Cancel(); } catch {}
         }
 
-        try { KillRemainingAria2Processes(); } catch {}
     }
-
-    private static void KillRemainingAria2Processes() => Aria2c.KillAllProcesses();
 
     private void RefreshProgressWaitNotices()
     {
@@ -91,12 +90,12 @@ public partial class DownloadsView : UserControl
             if (item.CancelRequested || item.StatusDetailText is null)
                 continue;
 
-            if (item.State is not (QueueItemState.Preparing or QueueItemState.Downloading))
+            if (item.State is not (QueueItemState.Preparing or QueueItemState.Downloading or QueueItemState.Extracting))
                 continue;
 
             bool paused = item.Type == QueueItemType.Legacy
                 ? item.LegacyExplorerService?.IsPaused == true || item.LegacyService?.IsPaused == true
-                : item.SophonService?.IsPaused == true;
+                : item.SophonExtractionControl?.IsPaused == true || item.SophonService?.IsPaused == true;
 
             if (paused || item.LastProgressTick <= 0)
                 continue;
@@ -588,7 +587,7 @@ public partial class DownloadsView : UserControl
         card.SetResourceReference(Border.BorderBrushProperty, "QueueBorderBrush");
 
         var grid = new Grid();
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < 6; i++)
             grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         var headerGrid = new Grid();
@@ -762,6 +761,17 @@ public partial class DownloadsView : UserControl
         };
         pauseButton.Click += (_, _) => PauseResumeItem(item);
 
+        var extractButton = new Button
+        {
+            Content = "EXTRACT",
+            Style = (Style)FindResource("QueueSecondaryButtonStyle"),
+            Margin = new Thickness(0, 0, 10, 0),
+            Visibility = Visibility.Collapsed,
+            IsEnabled = false,
+            Tag = "Extract"
+        };
+        extractButton.Click += async (_, _) => await ExtractSophonItemAsync(item);
+
         var cancelButton = new Button
         {
             Content = "CANCEL",
@@ -795,6 +805,8 @@ public partial class DownloadsView : UserControl
 
         removeButton.Click += (_, _) => RemoveItem(item);
 
+        if (item.Type == QueueItemType.Sophon)
+            buttonGrid.Children.Add(extractButton);
         buttonGrid.Children.Add(pauseButton);
         buttonGrid.Children.Add(cancelButton);
         buttonGrid.Children.Add(removeButton);
@@ -804,6 +816,29 @@ public partial class DownloadsView : UserControl
 
         Grid.SetRow(actionGrid, 4);
         grid.Children.Add(actionGrid);
+
+        var deleteChunksCheckBox = new CheckBox
+        {
+            Content = "Delete chunk after extraction",
+            IsChecked = item.DeleteChunksAfterExtraction,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new Thickness(0, 10, 0, 0),
+            Visibility = item.Type == QueueItemType.Sophon ? Visibility.Visible : Visibility.Collapsed
+        };
+        deleteChunksCheckBox.SetResourceReference(Control.ForegroundProperty, "TextBrush");
+        deleteChunksCheckBox.Checked += (_, _) =>
+        {
+            item.DeleteChunksAfterExtraction = true;
+            PersistHistory();
+        };
+        deleteChunksCheckBox.Unchecked += (_, _) =>
+        {
+            item.DeleteChunksAfterExtraction = false;
+            PersistHistory();
+        };
+        Grid.SetRow(deleteChunksCheckBox, 5);
+        grid.Children.Add(deleteChunksCheckBox);
 
         card.Child = grid;
 
@@ -815,6 +850,8 @@ public partial class DownloadsView : UserControl
         item.PauseButton = pauseButton;
         item.CancelButton = cancelButton;
         item.RemoveButton = removeButton;
+        item.ExtractButton = extractButton;
+        item.DeleteChunksCheckBox = deleteChunksCheckBox;
         item.Stats = statsGrid;
 
         SetItemControls(item);
@@ -922,7 +959,10 @@ public partial class DownloadsView : UserControl
             item.SetState(QueueItemState.Completed, "Download completed successfully.");
             item.ProgressBar.Value = 100;
             item.ProgressText.Text = $"{selectedNodes.Count:N0}/{selectedNodes.Count:N0} files";
+            item.PauseButton.Visibility = Visibility.Visible;
             item.PauseButton.IsEnabled = false;
+            item.PauseButton.Content = "PAUSE";
+            item.CancelButton.Visibility = Visibility.Visible;
             item.CancelButton.IsEnabled = false;
             item.RemoveButton.Visibility = Visibility.Visible;
             item.RemoveButton.IsEnabled = true;
@@ -1187,10 +1227,15 @@ public partial class DownloadsView : UserControl
             item.SetState(QueueItemState.Completed, "Chunk and manifest downloads completed successfully.");
             item.ProgressBar.Value = 100;
             item.ProgressText.Text = "100%";
+            item.PauseButton.Visibility = Visibility.Visible;
+            item.PauseButton.Content = "PAUSE";
             item.PauseButton.IsEnabled = false;
+            item.CancelButton.Visibility = Visibility.Visible;
             item.CancelButton.IsEnabled = false;
             item.RemoveButton.Visibility = Visibility.Visible;
             item.RemoveButton.IsEnabled = true;
+            item.ExtractButton.Visibility = Visibility.Visible;
+            item.ExtractButton.IsEnabled = true;
 
             PersistHistory();
             UpdateQueueSummary();
@@ -1236,7 +1281,13 @@ public partial class DownloadsView : UserControl
             .Where(pair => wanted.Contains(NormalizeExplorerPath(pair.Key)))
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
 
-        if (files.Count == 0)
+        List<SophonPatchArtifact> patchArtifacts = content.PatchArtifacts
+            .Where(artifact =>
+                wanted.Contains(NormalizeExplorerPath(artifact.OutputFile)) ||
+                wanted.Contains(NormalizeExplorerPath(artifact.TargetFile)))
+            .ToList();
+
+        if (files.Count == 0 && patchArtifacts.Count == 0)
             throw new InvalidOperationException("The selected Sophon Explorer files could not be resolved from the content manifest.");
 
         return new SophonContentSet
@@ -1245,6 +1296,7 @@ public partial class DownloadsView : UserControl
             FileManifest = manifest,
             SelectedContent = content.SelectedContent,
             ManifestFiles = content.ManifestFiles,
+            PatchArtifacts = patchArtifacts,
             ContentFilePaths = content.ContentFilePaths.ToDictionary(
                 pair => pair.Key,
                 pair => pair.Value.Where(path => wanted.Contains(NormalizeExplorerPath(path))).ToList(),
@@ -1254,6 +1306,132 @@ public partial class DownloadsView : UserControl
             PatchFromVersion = content.PatchFromVersion,
             PatchToVersion = content.PatchToVersion
         };
+    }
+
+    private async Task ExtractSophonItemAsync(QueueItem item)
+    {
+        if (item.Type != QueueItemType.Sophon || item.State != QueueItemState.Completed)
+            return;
+
+        var extractionCts = new CancellationTokenSource();
+        var extractionControl = new SophonExtractionControl();
+        item.SophonExtractionCancellationSource = extractionCts;
+        item.SophonExtractionControl = extractionControl;
+        item.CancelRequested = false;
+        item.ExtractButton.IsEnabled = false;
+        item.ExtractButton.Content = "EXTRACTING...";
+        item.PauseButton.Visibility = Visibility.Visible;
+        item.PauseButton.IsEnabled = true;
+        item.PauseButton.Content = "PAUSE";
+        item.CancelButton.Visibility = Visibility.Visible;
+        item.CancelButton.IsEnabled = true;
+        item.RemoveButton.Visibility = Visibility.Collapsed;
+        item.RemoveButton.IsEnabled = false;
+        item.SetState(QueueItemState.Extracting, "Extracting downloaded Sophon data...");
+        item.StatusText.Text = "EXTRACTING";
+        item.LastProgressTick = Environment.TickCount64;
+        UpdateQueueSummary();
+
+        try
+        {
+            if (item.SophonContent is null)
+            {
+                SophonContentSet? savedContent = await SophonExtractor.LoadMetadataAsync(
+                    item.DestinationDirectory, item.PatchFromVersion, extractionCts.Token);
+
+                if (savedContent is null)
+                {
+                    throw new InvalidOperationException(
+                        "No usable Sophon manifest was found in this download folder. Offline extraction requires the manifest files saved with the downloaded chunks.");
+                }
+
+                if (item.SophonSelectedFilePaths.Count > 0)
+                    savedContent = FilterSophonContent(savedContent, item.SophonSelectedFilePaths);
+
+                item.SophonContent = savedContent;
+            }
+
+            await extractionControl.WaitIfPausedAsync(extractionCts.Token);
+            item.ProgressBar.Value = 0;
+            item.ProgressText.Text = "Preparing extraction...";
+            item.StatusText.Text = "EXTRACTING";
+
+            var progress = new Progress<SophonExtractProgress>(update =>
+            {
+                if (item.State != QueueItemState.Extracting ||
+                    extractionCts.IsCancellationRequested || item.CancelRequested || extractionControl.IsPaused)
+                    return;
+
+                item.ProgressBar.Value = update.TotalFiles > 0
+                    ? Math.Clamp(update.ProcessedFiles * 100.0 / update.TotalFiles, 0, 100)
+                    : 100;
+                item.ProgressText.Text = $"{update.ProcessedFiles:N0} / {update.TotalFiles:N0} files";
+                item.StatusText.Text = "EXTRACTING";
+                item.LastProgressTick = Environment.TickCount64;
+            });
+
+            var extractor = new SophonExtractor();
+            SophonExtractResult result = await extractor.ExtractAsync(
+                item.SophonContent!, item.DestinationDirectory, extractionCts.Token, progress, extractionControl);
+            extractionCts.Token.ThrowIfCancellationRequested();
+            if (result.FailedFiles == 0 && result.SkippedFiles == 0)
+            {
+                if (item.DeleteChunksAfterExtraction)
+                {
+                    var store = new ChunkStore(item.DestinationDirectory);
+                    IEnumerable<string> chunkIds = item.SophonContent!.AllFiles
+                        .SelectMany(file => file.Chunks)
+                        .Select(chunk => chunk.Id)
+                        .Concat(item.SophonContent.PatchArtifacts.Select(artifact => artifact.Patch.Id));
+                    store.DeleteChunks(chunkIds);
+                }
+
+                item.SetState(QueueItemState.Completed, $"Extraction completed. {result.ExtractedFiles:N0} outputs extracted.");
+            }
+            else
+            {
+                item.SetState(QueueItemState.Completed, $"Extraction finished with issues. Extracted: {result.ExtractedFiles:N0}; Failed: {result.FailedFiles:N0}; Incomplete: {result.SkippedFiles:N0}. Chunk files were kept.");
+            }
+        }
+        catch (OperationCanceledException) when (extractionCts.IsCancellationRequested || item.CancelRequested)
+        {
+            item.CancelRequested = false;
+            item.SetState(QueueItemState.Completed, "Extraction cancelled. Downloaded chunks were kept; press EXTRACT to run it again.");
+            item.PauseButton.Content = "PAUSE";
+            item.PauseButton.IsEnabled = false;
+            item.CancelButton.IsEnabled = false;
+            item.RemoveButton.Visibility = Visibility.Visible;
+            item.RemoveButton.IsEnabled = true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Error(ex, "Sophon extraction failed for queue item {JobId}", item.JobId);
+            item.SetState(QueueItemState.Completed, $"Extraction failed: {ex.Message}. Chunk files were kept.");
+        }
+        finally
+        {
+            extractionControl.Resume();
+            if (ReferenceEquals(item.SophonExtractionControl, extractionControl))
+                item.SophonExtractionControl = null;
+            if (ReferenceEquals(item.SophonExtractionCancellationSource, extractionCts))
+                item.SophonExtractionCancellationSource = null;
+            extractionCts.Dispose();
+            item.ExtractButton.Content = "EXTRACT";
+            item.ExtractButton.IsEnabled = item.State == QueueItemState.Completed;
+            if (item.State == QueueItemState.Completed)
+            {
+                item.PauseButton.Content = "PAUSE";
+                item.PauseButton.IsEnabled = false;
+                item.PauseButton.Visibility = Visibility.Visible;
+                item.CancelButton.IsEnabled = false;
+                item.CancelButton.Visibility = Visibility.Visible;
+                item.RemoveButton.Visibility = Visibility.Visible;
+                item.RemoveButton.IsEnabled = true;
+            }
+        }
+
+        PersistHistory();
+        UpdateQueueSummary();
     }
 
     private void PauseResumeItem(QueueItem item)
@@ -1308,6 +1486,28 @@ public partial class DownloadsView : UserControl
                 item.StatusText.Text = "PAUSED";
                 item.StatusDetailText.Text = "Download paused.";
                 item.PauseButton.Content = "RESUME";
+            }
+
+            PersistHistory();
+            return;
+        }
+
+        if (item.SophonExtractionControl is SophonExtractionControl extractionControl)
+        {
+            if (extractionControl.IsPaused)
+            {
+                extractionControl.Resume();
+                item.PauseButton.Content = "PAUSE";
+                item.StatusText.Text = "EXTRACTING";
+                item.StatusDetailText.Text = "Extraction resumed.";
+                item.LastProgressTick = Environment.TickCount64;
+            }
+            else
+            {
+                extractionControl.Pause();
+                item.PauseButton.Content = "RESUME";
+                item.StatusText.Text = "PAUSED";
+                item.StatusDetailText.Text = "Extraction paused.";
             }
 
             PersistHistory();
@@ -1394,6 +1594,14 @@ public partial class DownloadsView : UserControl
         item.SetState(QueueItemState.Cancelling, "Stopping operation...");
         PersistHistory();
 
+        if (item.Type == QueueItemType.Sophon && item.SophonExtractionCancellationSource is not null)
+        {
+            item.PauseButton.IsEnabled = false;
+            item.CancelButton.IsEnabled = false;
+            TryCancel(item.SophonExtractionCancellationSource);
+            return;
+        }
+
         if (item.Type == QueueItemType.Legacy)
         {
             item.PauseButton.IsEnabled = false;
@@ -1438,6 +1646,12 @@ public partial class DownloadsView : UserControl
         TryCancel(item.SophonOperationCancellationSource);
         item.SophonOperationCancellationSource?.Dispose();
         item.SophonOperationCancellationSource = null;
+
+        TryCancel(item.SophonExtractionCancellationSource);
+        item.SophonExtractionCancellationSource?.Dispose();
+        item.SophonExtractionCancellationSource = null;
+        item.SophonExtractionControl?.Resume();
+        item.SophonExtractionControl = null;
 
         item.OperationGeneration++;
 
@@ -1599,6 +1813,11 @@ public partial class DownloadsView : UserControl
     private void SetItemControls(QueueItem item)
     {
         item.RemoveButton.Visibility = Visibility.Collapsed;
+        if (item.ExtractButton is not null)
+        {
+            item.ExtractButton.Visibility = Visibility.Collapsed;
+            item.ExtractButton.IsEnabled = false;
+        }
         item.PauseButton.Visibility = Visibility.Visible;
         item.CancelButton.Visibility = Visibility.Visible;
         item.PauseButton.IsEnabled = true;
@@ -1613,6 +1832,8 @@ public partial class DownloadsView : UserControl
         item.CancelButton.Visibility = Visibility.Visible;
         item.CancelButton.IsEnabled = true;
         item.RemoveButton.Visibility = Visibility.Collapsed;
+        item.ExtractButton.Visibility = Visibility.Collapsed;
+        item.ExtractButton.IsEnabled = false;
     }
 
     private static void SetSophonDownloadingControls(QueueItem item)
@@ -1623,6 +1844,8 @@ public partial class DownloadsView : UserControl
         item.CancelButton.Visibility = Visibility.Visible;
         item.CancelButton.IsEnabled = true;
         item.RemoveButton.Visibility = Visibility.Collapsed;
+        item.ExtractButton.Visibility = Visibility.Collapsed;
+        item.ExtractButton.IsEnabled = false;
     }
 
     private void SetCancelled(QueueItem item)
@@ -1675,6 +1898,7 @@ public partial class DownloadsView : UserControl
     {
         int active = _items.Count(item => item.State is
             QueueItemState.Preparing or
+            QueueItemState.Extracting or
             QueueItemState.Downloading or
             QueueItemState.Cancelling);
 
@@ -1750,6 +1974,7 @@ public partial class DownloadsView : UserControl
         GameRegion = item.Game?.Region,
         Version = item.Version,
         Channel = item.Channel,
+        DeleteChunksAfterExtraction = item.DeleteChunksAfterExtraction,
         SelectedCategoryIds = item.SelectedCategoryIds
             .Where(id => !string.IsNullOrWhiteSpace(id))
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -1787,7 +2012,7 @@ public partial class DownloadsView : UserControl
         QueueItemState entryState = entry.State switch
         {
             3 or 4 => QueueItemState.Cancelled,
-            0 or 1 or 2 or 5 or 6 or 7 or 8 => (QueueItemState)entry.State,
+            0 or 1 or 2 or 5 or 6 or 7 or 8 or 9 => (QueueItemState)entry.State,
             _ => QueueItemState.Cancelled
         };
 
@@ -1901,19 +2126,46 @@ public partial class DownloadsView : UserControl
 
         AddItem(sophonItem, false);
 
+        if (entryState == QueueItemState.Extracting)
+        {
+            sophonItem.SetState(QueueItemState.Completed, "Previous extraction was interrupted. Press EXTRACT to run it again; downloaded chunks were kept.");
+            sophonItem.ProgressText.Text = "Ready to extract again";
+            sophonItem.DeleteChunksAfterExtraction = entry.DeleteChunksAfterExtraction;
+            sophonItem.DeleteChunksCheckBox.IsChecked = entry.DeleteChunksAfterExtraction;
+            sophonItem.PauseButton.Content = "PAUSE";
+            sophonItem.PauseButton.IsEnabled = false;
+            sophonItem.PauseButton.Visibility = Visibility.Visible;
+            sophonItem.CancelButton.IsEnabled = false;
+            sophonItem.CancelButton.Visibility = Visibility.Visible;
+            sophonItem.ExtractButton.Visibility = Visibility.Visible;
+            sophonItem.ExtractButton.IsEnabled = true;
+            sophonItem.RemoveButton.Visibility = Visibility.Visible;
+            sophonItem.RemoveButton.IsEnabled = true;
+            return;
+        }
+
         if (entryState == QueueItemState.Completed)
         {
+            sophonItem.ProgressBar.Value = 100;
+            sophonItem.ProgressText.Text = "100%";
+            sophonItem.DeleteChunksAfterExtraction = entry.DeleteChunksAfterExtraction;
+            sophonItem.DeleteChunksCheckBox.IsChecked = entry.DeleteChunksAfterExtraction;
             sophonItem.SetState(QueueItemState.Completed, entry.StatusMessage ?? "Completed.");
+            sophonItem.PauseButton.Content = "PAUSE";
             sophonItem.PauseButton.IsEnabled = false;
-            sophonItem.PauseButton.Visibility = Visibility.Collapsed;
+            sophonItem.PauseButton.Visibility = Visibility.Visible;
             sophonItem.CancelButton.IsEnabled = false;
-            sophonItem.CancelButton.Visibility = Visibility.Collapsed;
+            sophonItem.CancelButton.Visibility = Visibility.Visible;
+            sophonItem.ExtractButton.Visibility = Visibility.Visible;
+            sophonItem.ExtractButton.IsEnabled = true;
             sophonItem.RemoveButton.Visibility = Visibility.Visible;
             sophonItem.RemoveButton.IsEnabled = true;
 
             return;
         }
 
+        sophonItem.DeleteChunksAfterExtraction = entry.DeleteChunksAfterExtraction;
+        sophonItem.DeleteChunksCheckBox.IsChecked = entry.DeleteChunksAfterExtraction;
         sophonItem.SetState(QueueItemState.Cancelled, "Download history restored. Ready to resume.");
         sophonItem.PauseButton.Content = "RESUME";
         sophonItem.PauseButton.IsEnabled = true;
@@ -1943,6 +2195,7 @@ public partial class DownloadsView : UserControl
     private static bool IsInterruptedState(QueueItemState state) =>
         state is QueueItemState.Preparing or
             QueueItemState.Downloading or
+            QueueItemState.Extracting or
             QueueItemState.Cancelling;
 
     private static string GetDefaultStateMessage(QueueItemState state) =>
@@ -1954,6 +2207,7 @@ public partial class DownloadsView : UserControl
             QueueItemState.Downloading => "Downloading...",
             QueueItemState.Queued => "Waiting for an available queue slot...",
             QueueItemState.Preparing => "Preparing...",
+            QueueItemState.Extracting => "Extracting downloaded Sophon data...",
             QueueItemState.Cancelling => "Stopping operation...",
             _ => "Ready."
         };
@@ -1963,10 +2217,12 @@ public partial class DownloadsView : UserControl
         switch (item.State)
         {
             case QueueItemState.Completed:
+                item.ProgressBar.Value = 100;
+                item.ProgressText.Text = "100%";
                 item.PauseButton.IsEnabled = false;
-                item.PauseButton.Visibility = Visibility.Collapsed;
+                item.PauseButton.Visibility = Visibility.Visible;
                 item.CancelButton.IsEnabled = false;
-                item.CancelButton.Visibility = Visibility.Collapsed;
+                item.CancelButton.Visibility = Visibility.Visible;
                 item.RemoveButton.Visibility = Visibility.Visible;
                 item.RemoveButton.IsEnabled = true;
                 break;
@@ -2050,7 +2306,8 @@ public partial class DownloadsView : UserControl
         Cancelling = 5,
         Completed = 6,
         Cancelled = 7,
-        Failed = 8
+        Failed = 8,
+        Extracting = 9
     }
 
     private sealed class LegacyExplorerArchiveHistory
@@ -2080,6 +2337,8 @@ public partial class DownloadsView : UserControl
         public SophonContentSet? SophonContent { get; set; }
         public SophonDownloadService? SophonService { get; set; }
         public CancellationTokenSource? SophonOperationCancellationSource { get; set; }
+        public CancellationTokenSource? SophonExtractionCancellationSource { get; set; }
+        public SophonExtractionControl? SophonExtractionControl { get; set; }
         public long OperationGeneration { get; set; }
         public DownloadService? LegacyService { get; set; }
         public LegacyExplorerService? LegacyExplorerService { get; set; }
@@ -2099,6 +2358,9 @@ public partial class DownloadsView : UserControl
         public Button PauseButton { get; set; } = null!;
         public Button CancelButton { get; set; } = null!;
         public Button RemoveButton { get; set; } = null!;
+        public Button ExtractButton { get; set; } = null!;
+        public CheckBox DeleteChunksCheckBox { get; set; } = null!;
+        public bool DeleteChunksAfterExtraction { get; set; } = true;
         public Grid Stats { get; set; } = null!;
         public bool CancelRequested { get; set; }
         public long LastProgressTick { get; set; }
@@ -2132,6 +2394,7 @@ public partial class DownloadsView : UserControl
                 {
                     QueueItemState.Queued => "QUEUED",
                     QueueItemState.Preparing => "PREPARING",
+                    QueueItemState.Extracting => "EXTRACTING",
                     QueueItemState.Downloading => "DOWNLOADING",
                     QueueItemState.Cancelling => "CANCELLING",
                     QueueItemState.Completed => "COMPLETED",

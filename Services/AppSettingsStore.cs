@@ -4,8 +4,10 @@ namespace KitsuneSophonDownloader;
 
 internal static class ConcurrencyDefaults
 {
-    public static int Threads => Math.Max(2, (Environment.ProcessorCount + 3) / 4);
-    public static int MaxHttpConnections => Math.Max(4, Threads);
+    public static int Threads => Math.Clamp(Environment.ProcessorCount * 2, 4, 12);
+    public static int MaxHttpConnections => Math.Clamp(Threads * 2, 8, 32);
+    public static int PreviousThreads => Math.Max(2, (Environment.ProcessorCount + 3) / 4);
+    public static int PreviousMaxHttpConnections => Math.Max(4, PreviousThreads);
     public const int DefaultMaxConcurrentDownloads = 3;
 }
 
@@ -29,7 +31,7 @@ public sealed class AppSettings
     public bool ShowConsole { get; set; } = false;
     public string DownloadMode { get; set; } = "Parallel";
     public int MaxConcurrentDownloads { get; set; } = ConcurrencyDefaults.DefaultMaxConcurrentDownloads;
-    public string LogLevel { get; set; } = "Debug";
+    public string LogLevel { get; set; } = "Info";
 }
 
 public static class AppSettingsStore
@@ -64,13 +66,13 @@ public static class AppSettingsStore
                     ProxyPort = GetInt(values, "ProxyPort", 8080, 1, 65535),
                     Dns = Get(values, "Dns", ""),
                     SpeedLimitKbps = GetInt(values, "SpeedLimitKbps", 0, 0, 1024 * 1024),
-                    Threads = ResolveConcurrencyValue(values, "Threads", ConcurrencyDefaults.Threads, 8, 1, 64),
-                    MaxHttpHandle = ResolveConcurrencyValue(values, "MaxHttpHandle", ConcurrencyDefaults.MaxHttpConnections, 16, 1, 256),
+                    Threads = ResolveConcurrencyValue(values, "Threads", ConcurrencyDefaults.Threads, 8, 1, 64, ConcurrencyDefaults.PreviousThreads),
+                    MaxHttpHandle = ResolveConcurrencyValue(values, "MaxHttpHandle", ConcurrencyDefaults.MaxHttpConnections, 16, 1, 256, ConcurrencyDefaults.PreviousMaxHttpConnections),
                     BackgroundImagePath = Get(values, "BackgroundImagePath", string.Empty),
                     ShowConsole = GetBool(values, "ShowConsole", false),
                     DownloadMode = NormalizeDownloadMode(Get(values, "DownloadMode", "Parallel")),
                     MaxConcurrentDownloads = GetInt(values, "MaxConcurrentDownloads", ConcurrencyDefaults.DefaultMaxConcurrentDownloads, 1, 8),
-                    LogLevel = NormalizeLogLevel(Get(values, "LogLevel", "Debug"))
+                    LogLevel = NormalizeLogLevel(Get(values, "LogLevel", "Info"))
                 };
                 _cachedSettings = settings;
                 Logger.Info($"Settings initialized. Threads={settings.Threads}, MaxHttpHandle={settings.MaxHttpHandle}, ShowConsole={settings.ShowConsole}, Theme={settings.ThemeMode}/{settings.ThemePalette}.");
@@ -211,12 +213,19 @@ public static class AppSettingsStore
             : fallback;
     }
 
-    private static int ResolveConcurrencyValue(Dictionary<string, string> values, string key, int autoDefault, int legacyDefault, int min, int max)
+    private static int ResolveConcurrencyValue(
+        Dictionary<string, string> values,
+        string key,
+        int autoDefault,
+        int legacyDefault,
+        int min,
+        int max,
+        params int[] previousDefaults)
     {
         if (!values.TryGetValue(key, out string? raw) || !int.TryParse(raw, out int parsed))
             return autoDefault;
 
-        if (parsed == legacyDefault)
+        if (parsed == legacyDefault || previousDefaults.Contains(parsed))
             return autoDefault;
 
         return Math.Clamp(parsed, min, max);
@@ -242,6 +251,6 @@ public static class AppSettingsStore
         "warn" => "Warn",
         "error" => "Error",
         "fatal" => "Fatal",
-        _ => "Debug"
+        _ => "Info"
     };
 }

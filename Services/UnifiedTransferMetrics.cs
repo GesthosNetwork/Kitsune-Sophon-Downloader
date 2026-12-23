@@ -8,7 +8,6 @@ public readonly record struct UnifiedTransferMetricsSnapshot(
 public sealed class UnifiedTransferMetrics
 {
     private const double SpeedSmoothingFactor = 0.20;
-    private const double EtaSmoothingFactor = 0.25;
     private const long PublishIntervalMilliseconds = 250;
     private const long SpeedWindowMilliseconds = 5000;
     private const long ResetAfterIdleMilliseconds = 5000;
@@ -19,7 +18,6 @@ public sealed class UnifiedTransferMetrics
     private long _totalBytes;
     private long _lastPublishTime;
     private double _smoothedSpeed;
-    private double? _smoothedEtaSeconds;
     private long _lastTransferredBytes;
     private long _lastMovementTime;
 
@@ -31,7 +29,6 @@ public sealed class UnifiedTransferMetrics
             _totalBytes = Math.Max(0, totalBytes);
             _lastPublishTime = Environment.TickCount64;
             _smoothedSpeed = 0;
-            _smoothedEtaSeconds = null;
             _lastTransferredBytes = 0;
             _lastMovementTime = _lastPublishTime;
         }
@@ -39,7 +36,8 @@ public sealed class UnifiedTransferMetrics
 
     public void SetTotalBytes(long totalBytes)
     {
-        lock (_lock) _totalBytes = Math.Max(0, totalBytes);
+        lock (_lock)
+            _totalBytes = Math.Max(0, totalBytes);
     }
 
     public UnifiedTransferMetricsSnapshot Update(
@@ -58,6 +56,7 @@ public sealed class UnifiedTransferMetrics
             if (shouldSample)
             {
                 _samples.Enqueue((now, transferredBytes));
+
                 while (_samples.Count > 1 && now - _samples.Peek().Time > SpeedWindowMilliseconds)
                     _samples.Dequeue();
 
@@ -73,14 +72,15 @@ public sealed class UnifiedTransferMetrics
                     long elapsed = now - oldest.Time;
                     long delta = transferredBytes - oldest.Bytes;
 
-                    if (elapsed >= 500 && delta > 0)
+                    if (elapsed >= PublishIntervalMilliseconds && delta > 0)
                     {
-                        double rawSpeed = delta * 1000d / elapsed;
-                        if (IsFinitePositive(rawSpeed))
+                        double measuredSpeed = delta * 1000d / elapsed;
+
+                        if (IsFinitePositive(measuredSpeed))
                         {
                             _smoothedSpeed = _smoothedSpeed <= 0
-                                ? rawSpeed
-                                : _smoothedSpeed * (1d - SpeedSmoothingFactor) + rawSpeed * SpeedSmoothingFactor;
+                                ? measuredSpeed
+                                : _smoothedSpeed * (1d - SpeedSmoothingFactor) + measuredSpeed * SpeedSmoothingFactor;
                         }
                     }
                 }
@@ -89,42 +89,36 @@ public sealed class UnifiedTransferMetrics
             if (now - _lastMovementTime >= ResetAfterIdleMilliseconds)
                 _smoothedSpeed = 0;
 
-            long remainingBytes = _totalBytes > 0
+            bool hasKnownTotal = _totalBytes > 0;
+            long remainingBytes = hasKnownTotal
                 ? Math.Max(0, _totalBytes - availableBytes)
                 : 0;
-
-            TimeSpan? eta = CalculateEta(remainingBytes);
+            TimeSpan? eta = hasKnownTotal ? CalculateEta(remainingBytes) : null;
 
             return new UnifiedTransferMetricsSnapshot(
                 Math.Max(0, _smoothedSpeed),
-                eta, availableBytes, remainingBytes);
+                eta,
+                availableBytes,
+                remainingBytes);
         }
     }
 
     private TimeSpan? CalculateEta(long remainingBytes)
     {
         if (remainingBytes <= 0)
-        {
-            _smoothedEtaSeconds = 0;
             return TimeSpan.Zero;
-        }
 
-        if (_smoothedSpeed <= 0 || !IsFinitePositive(_smoothedSpeed))
-        {
-            _smoothedEtaSeconds = null;
-            return null;
-        }
-
-        double rawEtaSeconds = remainingBytes / _smoothedSpeed;
-        if (!IsFinitePositive(rawEtaSeconds))
+        if (!IsFinitePositive(_smoothedSpeed))
             return null;
 
-        _smoothedEtaSeconds = !_smoothedEtaSeconds.HasValue
-            ? rawEtaSeconds
-            : _smoothedEtaSeconds.Value * (1d - EtaSmoothingFactor) + rawEtaSeconds * EtaSmoothingFactor;
+        double etaSeconds = remainingBytes / _smoothedSpeed;
+        if (!IsFinitePositive(etaSeconds))
+            return null;
 
-        double clamped = Math.Min(_smoothedEtaSeconds.Value, TimeSpan.MaxValue.TotalSeconds);
-        return TimeSpan.FromSeconds(Math.Max(0, clamped));
+        if (etaSeconds >= TimeSpan.MaxValue.TotalSeconds)
+            return TimeSpan.MaxValue;
+
+        return TimeSpan.FromSeconds(etaSeconds);
     }
 
     private static bool IsFinitePositive(double value) =>

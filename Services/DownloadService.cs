@@ -1,5 +1,3 @@
-using System.Text.RegularExpressions;
-
 namespace KitsuneSophonDownloader.Services;
 
 public enum DownloadErrorType
@@ -48,48 +46,45 @@ public class DownloadProgressInfo
 
 public sealed class DownloadService : IDisposable
 {
-    private static readonly Logger Logger =
-        LogManager.GetCurrentClassLogger();
-
-    private static readonly Regex HttpStatusRegex = new(
-        @"(?:HTTP(?:/\d(?:\.\d)?)?\s+|status(?:\s+code)?\s*[:=]\s*)(?<status>401|403|404|408|429|4\d{2}|5\d{2})",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-    private readonly Aria2c _aria2c = new();
-    private string _logJobId = "n/a";
-    private string _logJobTitle = "n/a";
+    private const int BufferSize = 1024 * 1024;
+    private const int MaxRetryCount = 3;
+    private const long MinimumParallelDownloadSize = 2L * 1024 * 1024;
+    private const long MinimumRangeSegmentSize = 1024L * 1024;
+    private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
+    private static readonly JsonSerializerOptions RangeStateJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        WriteIndented = false
+    };
 
     private readonly HttpClient _http;
-
-    public DownloadService()
-    {
-        AppSettings settings = AppSettingsStore.Load();
-        _http = new HttpClient(NetworkClient.CreateHandler(settings))
-        {
-            Timeout = TimeSpan.FromSeconds(10)
-        };
-    }
-
     private readonly object _stateLock = new();
-    private TaskCompletionSource<bool> _resumeSource = CreateCompletedSource();
     private readonly object _aggregateLock = new();
-
-    public void SetLogContext(string jobId, string jobTitle)
-    {
-        _logJobId = string.IsNullOrWhiteSpace(jobId) ? "n/a" : jobId;
-        _logJobTitle = string.IsNullOrWhiteSpace(jobTitle) ? "n/a" : jobTitle;
-    }
-
-    private string JobContext => $"Job={_logJobId}; Title=\"{_logJobTitle}\"";
-    private readonly UnifiedTransferMetrics _transferMetrics = new();
     private readonly Dictionary<int, long> _legacyFileInitialBytes = new();
     private readonly Dictionary<int, long> _legacyFileTotalBytes = new();
+    private readonly Dictionary<int, RemoteResourceInfo> _remoteResources = new();
+    private TaskCompletionSource<bool> _resumeSource = CreateCompletedSource();
+    private CancellationTokenSource? _activeCancellationSource;
+    private string _logJobId = "n/a";
+    private string _logJobTitle = "n/a";
     private bool _isPaused;
     private bool _disposed;
     private long _legacyCompletedAvailableBytes;
     private long _legacyCompletedTransferredBytes;
     private long _legacyKnownTotalBytes;
     private bool _legacyAllTotalsKnown;
+    private int _legacyExpectedFileCount;
+    private long _lastRangeProgressTick;
+    private readonly UnifiedTransferMetrics _transferMetrics = new();
+
+    public DownloadService()
+    {
+        AppSettings settings = AppSettingsStore.Load();
+        _http = new HttpClient(NetworkClient.CreateHandler(settings))
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+    }
 
     public bool IsPaused
     {
@@ -98,6 +93,14 @@ public sealed class DownloadService : IDisposable
             lock (_stateLock)
                 return _isPaused;
         }
+    }
+
+    private string JobContext => $"Job={_logJobId}; Title=\"{_logJobTitle}\"";
+
+    public void SetLogContext(string jobId, string jobTitle)
+    {
+        _logJobId = string.IsNullOrWhiteSpace(jobId) ? "n/a" : jobId;
+        _logJobTitle = string.IsNullOrWhiteSpace(jobTitle) ? "n/a" : jobTitle;
     }
 
     public void Pause()
@@ -110,12 +113,10 @@ public sealed class DownloadService : IDisposable
                 return;
 
             _isPaused = true;
-            _resumeSource = new TaskCompletionSource<bool>(
-                TaskCreationOptions.RunContinuationsAsynchronously);
+            _resumeSource = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
         Logger.Info($"Legacy download paused. {JobContext}");
-        _aria2c.Pause();
     }
 
     public void Cancel()
@@ -123,11 +124,13 @@ public sealed class DownloadService : IDisposable
         if (_disposed)
             return;
 
-        try { _aria2c.Cancel(); }
+        try { _activeCancellationSource?.Cancel(); }
         catch (Exception ex)
         {
-            Logger.Debug(ex, $"Legacy download process cancellation failed. {JobContext}");
+            Logger.Debug(ex, $"Legacy download cancellation failed. {JobContext}");
         }
+
+        Resume();
     }
 
     public void Resume()
@@ -152,26 +155,30 @@ public sealed class DownloadService : IDisposable
     }
 
     public async Task DownloadAllAsync(
-        List<string> urls, string destFolder, IProgress<DownloadProgressInfo> progress, CancellationToken ct)
+        List<string> urls,
+        string destFolder,
+        IProgress<DownloadProgressInfo> progress,
+        CancellationToken ct)
     {
         ThrowIfDisposed();
-
-        if (urls is null)
-            throw new ArgumentNullException(nameof(urls));
-
-        if (progress is null)
-            throw new ArgumentNullException(nameof(progress));
+        ArgumentNullException.ThrowIfNull(urls);
+        ArgumentNullException.ThrowIfNull(progress);
 
         if (string.IsNullOrWhiteSpace(destFolder))
             throw new ArgumentException("Destination folder cannot be empty.", nameof(destFolder));
 
-        Directory.CreateDirectory(destFolder);
-        ResetAggregateLegacyMetrics();
-        await PrepareLegacyAggregateTotalsAsync(urls, destFolder, ct);
-        Logger.Info($"Legacy download started. {JobContext}; Files={urls.Count:N0}; Destination={destFolder}");
+        using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        lock (_stateLock)
+            _activeCancellationSource = linkedCancellation;
+        ct = linkedCancellation.Token;
 
         try
         {
+            Directory.CreateDirectory(destFolder);
+            ResetAggregateLegacyMetrics();
+            await PrepareLegacyAggregateTotalsAsync(urls, ct);
+            Logger.Info($"Legacy native download started. {JobContext}; Files={urls.Count:N0}; Destination={destFolder}");
+
             for (int i = 0; i < urls.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -180,27 +187,44 @@ public sealed class DownloadService : IDisposable
                 string url = urls[i];
                 string fileName = GetFileName(url);
                 string finalPath = Path.Combine(destFolder, fileName);
-                string controlPath = finalPath + ".aria2";
+                int currentIndex = i + 1;
+                long? totalBytes = _remoteResources.TryGetValue(currentIndex, out RemoteResourceInfo? remote)
+                    ? remote.TotalBytes
+                    : null;
 
-                Logger.Info($"Preparing file {i + 1}/{urls.Count}: {fileName}");
+                Logger.Info($"Preparing file {currentIndex}/{urls.Count}: {fileName}");
 
-                if (File.Exists(finalPath) && !File.Exists(controlPath))
+                bool hasPreviousEngineState = File.Exists(finalPath + ".aria2");
+                if (File.Exists(finalPath) && !hasPreviousEngineState &&
+                    totalBytes.HasValue && new FileInfo(finalPath).Length == totalBytes.Value)
                 {
                     long existingSize = new FileInfo(finalPath).Length;
                     Logger.Info($"Skipping existing file: {fileName} ({existingSize:N0} bytes)");
-                    BeginLegacyFile(i + 1, existingSize, existingSize);
-                    ReportLegacyAggregateProgress(fileName, i + 1, urls.Count, existingSize, existingSize, 100, progress, true);
-                    CommitLegacyFile(i + 1, existingSize, existingSize);
+                    BeginLegacyFile(currentIndex, existingSize, existingSize);
+                    ReportLegacyAggregateProgress(fileName, currentIndex, urls.Count, existingSize, existingSize, 100, progress, true);
+                    CommitLegacyFile(currentIndex, existingSize, existingSize);
                     continue;
                 }
 
-                int currentIndex = i + 1;
-                long initialBytes = File.Exists(finalPath) ? new FileInfo(finalPath).Length : 0;
-                BeginLegacyFile(currentIndex, initialBytes, _legacyFileTotalBytes.GetValueOrDefault(currentIndex));
-                await DownloadOneAsync(url, finalPath, currentIndex, urls.Count, progress, ct);
+                if (File.Exists(finalPath))
+                {
+                    Logger.Warn($"Removing incomplete legacy output from an earlier version: {finalPath}");
+                    TryDeleteFile(finalPath);
+                }
+
+                TryDeleteFile(finalPath + ".aria2");
+                BeginLegacyFile(currentIndex, 0, totalBytes.GetValueOrDefault(0));
+                await DownloadOneWithNativeHttpAsync(
+                    url,
+                    finalPath,
+                    currentIndex,
+                    urls.Count,
+                    progress,
+                    remote ?? new RemoteResourceInfo(),
+                    ct);
             }
 
-            Logger.Info($"Legacy download completed successfully. {JobContext}");
+            Logger.Info($"Legacy native download completed successfully. {JobContext}");
         }
         catch (OperationCanceledException)
         {
@@ -209,228 +233,721 @@ public sealed class DownloadService : IDisposable
         }
         catch (Exception ex)
         {
-            Logger.Error(ex, "Legacy download failed.");
+            Logger.Error(ex, $"Legacy native download failed. {JobContext}");
             throw;
         }
-        finally { Resume(); }
+        finally
+        {
+            lock (_stateLock)
+            {
+                if (ReferenceEquals(_activeCancellationSource, linkedCancellation))
+                    _activeCancellationSource = null;
+            }
+
+            Resume();
+        }
     }
 
-    private async Task DownloadOneAsync(
-        string url, string finalPath, int fileIndex, int fileCount, IProgress<DownloadProgressInfo> progress, CancellationToken ct)
+    private async Task PrepareLegacyAggregateTotalsAsync(
+        IReadOnlyList<string> urls,
+        CancellationToken ct)
     {
-        ThrowIfDisposed();
-        string fileName = Path.GetFileName(finalPath);
+        _remoteResources.Clear();
+        _legacyExpectedFileCount = urls.Count;
 
-        if (!AppSettingsStore.Load().UseAria2c)
+        AppSettings settings = AppSettingsStore.Load();
+        int probeConcurrency = Math.Clamp(Math.Min(settings.Threads, settings.MaxHttpHandle), 1, 16);
+        using var probeSemaphore = new SemaphoreSlim(probeConcurrency, probeConcurrency);
+
+        var probeTasks = urls.Select(async (url, index) =>
         {
-            await DownloadOneWithHttpAsync(url, finalPath, fileIndex, fileCount, progress, ct);
-            return;
+            await probeSemaphore.WaitAsync(ct);
+            try
+            {
+                await WaitIfPausedAsync(ct);
+                RemoteResourceInfo remote = await ProbeRemoteResourceAsync(url, ct);
+                return (Index: index + 1, Remote: remote);
+            }
+            finally
+            {
+                probeSemaphore.Release();
+            }
+        }).ToArray();
+
+        var probeResults = await Task.WhenAll(probeTasks);
+        bool allKnown = true;
+        long knownTotal = 0;
+
+        foreach (var result in probeResults)
+        {
+            _remoteResources[result.Index] = result.Remote;
+            _legacyFileTotalBytes[result.Index] = result.Remote.TotalBytes.GetValueOrDefault(0);
+
+            if (result.Remote.TotalBytes is > 0)
+                knownTotal = SaturatingAdd(knownTotal, result.Remote.TotalBytes.Value);
+            else
+                allKnown = false;
         }
 
-        await TryValidateRemoteResourceAsync(url, ct);
-        long? totalBytes = await TryGetRemoteLengthAsync(url, ct);
-        Logger.Info($"Legacy remote file: {fileName}, size: " + $"{(totalBytes.HasValue ? $"{totalBytes.Value:N0} bytes" : "unknown")}");
-        ReportLegacyAggregateProgress(fileName, fileIndex, fileCount, 0, totalBytes, 0, progress, true);
-        string? lastOutput = null;
-        int exitCode;
+        lock (_aggregateLock)
+        {
+            _legacyKnownTotalBytes = knownTotal;
+            _legacyAllTotalsKnown = allKnown && urls.Count > 0;
+            _transferMetrics.SetTotalBytes(_legacyAllTotalsKnown ? _legacyKnownTotalBytes : 0);
+        }
+    }
+
+    private async Task<RemoteResourceInfo> ProbeRemoteResourceAsync(string url, CancellationToken ct)
+    {
+        ThrowIfDisposed();
 
         try
         {
-            Logger.Info($"Starting aria2c download. {JobContext}; File={fileName}");
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.Range = new RangeHeaderValue(0, 0);
 
-            exitCode = await _aria2c.RunAsync(
-                url, Path.GetDirectoryName(finalPath)!, fileName, 0, line =>
-                {
-                    lastOutput = line;
-                    Logger.Debug($"aria2c [{fileName}]: {line}");
-                },
-                ariaProgress =>
-                {
-                    long currentFileBytes = ariaProgress.BytesReceived.GetValueOrDefault();
-                    long currentTotal = ariaProgress.TotalBytes ?? totalBytes ?? 0;
-                    if (currentTotal > 0)
-                        RegisterLegacyFileTotal(fileIndex, currentTotal);
+            using HttpResponseMessage response = await _http.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead,
+                ct);
 
-                    ReportLegacyAggregateProgress(
-                        fileName, fileIndex, fileCount, currentFileBytes, ariaProgress.TotalBytes ?? totalBytes,
-                        ariaProgress.Percent ?? CalculatePercent(currentFileBytes, ariaProgress.TotalBytes ?? totalBytes),
-                        progress, false,
-                        reportedSpeedBytesPerSecond: ariaProgress.SpeedBytesPerSecond,
-                        reportedEta: ariaProgress.Eta);
-                },
-                ct,
-                Math.Clamp(AppSettingsStore.Load().MaxHttpHandle, 1, 256),
-                Math.Clamp(AppSettingsStore.Load().Threads, 1, 64),
-                Math.Max(0, AppSettingsStore.Load().SpeedLimitKbps) * 1024L,
-                AppSettingsStore.Load().LogLevel,
-                AppSettingsStore.Load().Dns,
-                AppSettingsStore.Load().ProxyMode,
-                AppSettingsStore.Load().ProxyHost,
-                AppSettingsStore.Load().ProxyPort);
-        }
-        catch (OperationCanceledException)
-        {
-            Logger.Info($"aria2c download cancelled. {JobContext}; File={fileName}");
-            throw;
-        }
-        catch (Exception ex)
-        {
-            Logger.Error(ex, $"aria2c execution failed: {fileName}");
-            throw;
-        }
-
-        if (IsPaused)
-        {
-            Logger.Info($"Download interrupted by pause state: {fileName}");
-            await WaitIfPausedAsync(ct);
-            await DownloadOneAsync(url, finalPath, fileIndex, fileCount, progress, ct);
-            return;
-        }
-
-        ct.ThrowIfCancellationRequested();
-
-        if (exitCode != 0)
-        {
-            Logger.Error($"aria2c failed for {fileName} with exit code {exitCode}. Last output: {lastOutput}");
-            throw BuildDownloadException(exitCode, lastOutput, url, fileName);
-        }
-
-        if (!File.Exists(finalPath))
-        {
-            Logger.Error($"aria2c completed but file was not found: {finalPath}");
-
-            throw new DownloadException(
-                DownloadErrorType.ProcessError, "The download process completed, but the downloaded file was not found.",
-                url, fileName: fileName, processExitCode: exitCode);
-        }
-
-        long downloadedSize = new FileInfo(finalPath).Length;
-
-        if (totalBytes is > 0 && downloadedSize != totalBytes.Value)
-        {
-            Logger.Error($"Invalid file size for {fileName}. Expected {totalBytes.Value:N0}, got {downloadedSize:N0}.");
-
-            throw new DownloadException(
-                DownloadErrorType.ProcessError, $"The downloaded file size is invalid. Expected {totalBytes.Value} bytes, got {downloadedSize} bytes.",
-                url, fileName: fileName, processExitCode: exitCode);
-        }
-
-        string controlPath = finalPath + ".aria2";
-
-        if (File.Exists(controlPath))
-        {
-            try
+            if (response.StatusCode == HttpStatusCode.PartialContent)
             {
-                File.Delete(controlPath);
-                Logger.Debug($"Removed aria2 control file: {controlPath}");
-            }
-            catch (Exception ex)
-            {
-                Logger.Warn(ex, $"Unable to remove aria2 control file: {controlPath}");
-            }
-        }
+                long? total = response.Content.Headers.ContentRange?.Length;
+                bool validRange = response.Content.Headers.ContentRange?.From == 0 &&
+                                  response.Content.Headers.ContentRange?.To == 0;
 
-        ReportLegacyAggregateProgress(fileName, fileIndex, fileCount, downloadedSize, totalBytes ?? downloadedSize, 100, progress, true);
-        CommitLegacyFile(fileIndex, downloadedSize, totalBytes ?? downloadedSize);
-        Logger.Info($"Legacy file download completed. {JobContext}; File={fileName}; Bytes={downloadedSize:N0}");
+                if (total is null)
+                    return await ProbeRemoteResourceWithHeadAsync(url, ct);
+
+                return new RemoteResourceInfo
+                {
+                    TotalBytes = total,
+                    SupportsRanges = validRange && total is > 0,
+                    ETag = response.Headers.ETag?.ToString(),
+                    LastModified = response.Content.Headers.LastModified
+                };
+            }
+
+            if (response.StatusCode == HttpStatusCode.OK)
+            {
+                long? totalBytes = response.Content.Headers.ContentLength;
+                RemoteResourceInfo head = new();
+                if (totalBytes is null)
+                {
+                    response.Dispose();
+                    head = await ProbeRemoteResourceWithHeadAsync(url, ct);
+                }
+
+                return new RemoteResourceInfo
+                {
+                    TotalBytes = totalBytes ?? head.TotalBytes,
+                    SupportsRanges = false,
+                    ETag = response.Headers.ETag?.ToString() ?? head.ETag,
+                    LastModified = response.Content.Headers.LastModified ?? head.LastModified
+                };
+            }
+
+            if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable &&
+                response.Content.Headers.ContentRange?.Length == 0)
+            {
+                return new RemoteResourceInfo { TotalBytes = 0, SupportsRanges = false };
+            }
+
+            if (response.StatusCode is HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotImplemented)
+                return await ProbeRemoteResourceWithHeadAsync(url, ct);
+
+            throw CreateHttpDownloadException(url, response.StatusCode);
+        }
+        catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            Logger.Warn(ex, $"Range capability probe timed out. Trying HEAD instead: {url}");
+            return await ProbeRemoteResourceWithHeadAsync(url, ct);
+        }
+        catch (HttpRequestException ex)
+        {
+            Logger.Warn(ex, $"Range capability probe failed. Trying HEAD instead: {url}");
+            return await ProbeRemoteResourceWithHeadAsync(url, ct);
+        }
     }
 
-    private async Task DownloadOneWithHttpAsync(
-        string url, string finalPath, int fileIndex, int fileCount, IProgress<DownloadProgressInfo> progress, CancellationToken ct)
+    private async Task<RemoteResourceInfo> ProbeRemoteResourceWithHeadAsync(string url, CancellationToken ct)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Head, url);
+            using HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+
+            if (response.IsSuccessStatusCode)
+            {
+                return new RemoteResourceInfo
+                {
+                    TotalBytes = response.Content.Headers.ContentLength,
+                    SupportsRanges = response.Headers.AcceptRanges.Any(range =>
+                        string.Equals(range, "bytes", StringComparison.OrdinalIgnoreCase)),
+                    ETag = response.Headers.ETag?.ToString(),
+                    LastModified = response.Content.Headers.LastModified
+                };
+            }
+
+            Logger.Debug($"Remote metadata HEAD returned HTTP {(int)response.StatusCode}; download will continue without the unavailable metadata: {url}");
+            return new RemoteResourceInfo();
+        }
+        catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
+        {
+            Logger.Warn(ex, $"Remote metadata HEAD request timed out: {url}");
+        }
+        catch (HttpRequestException ex)
+        {
+            Logger.Warn(ex, $"Remote metadata HEAD request failed: {url}");
+        }
+
+        return new RemoteResourceInfo();
+    }
+
+    private async Task DownloadOneWithNativeHttpAsync(
+        string url,
+        string finalPath,
+        int fileIndex,
+        int fileCount,
+        IProgress<DownloadProgressInfo> progress,
+        RemoteResourceInfo remote,
+        CancellationToken ct)
     {
         ThrowIfDisposed();
-
+        await WaitIfPausedAsync(ct);
         string fileName = Path.GetFileName(finalPath);
-        AppSettings settings = AppSettingsStore.Load();
-        long speedLimitBytesPerSecond = Math.Max(0, settings.SpeedLimitKbps) * 1024L;
         string? directory = Path.GetDirectoryName(finalPath);
         if (!string.IsNullOrWhiteSpace(directory))
             Directory.CreateDirectory(directory);
 
-        long existingBytes = File.Exists(finalPath) ? new FileInfo(finalPath).Length : 0;
-        long? totalBytes = await TryGetRemoteLengthAsync(url, ct);
-        RegisterLegacyFileTotal(fileIndex, totalBytes ?? 0);
-        BeginLegacyFile(fileIndex, existingBytes, totalBytes ?? 0);
-
-        Logger.Info($"Starting HTTP download: {fileName}; resume bytes: {existingBytes:N0}");
-        ReportLegacyAggregateProgress(fileName, fileIndex, fileCount, existingBytes, totalBytes, CalculatePercent(existingBytes, totalBytes), progress, true);
-
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        if (existingBytes > 0)
-            request.Headers.Range = new RangeHeaderValue(existingBytes, null);
-
-        using HttpResponseMessage response = await _http.SendAsync(
-            request, HttpCompletionOption.ResponseHeadersRead, ct);
-
-        if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.PartialContent)
-        {
-            DownloadException httpError = CreateHttpDownloadException(url, response.StatusCode);
-            throw new DownloadException(
-                httpError.ErrorType, $"HTTP download failed: {(int)response.StatusCode} {response.ReasonPhrase}",
-                url, (int)response.StatusCode, fileName: fileName, innerException: httpError);
-        }
-
-        bool resumeAccepted = existingBytes > 0 && response.StatusCode == HttpStatusCode.PartialContent;
-        if (!resumeAccepted)
-            existingBytes = 0;
-        SetLegacyFileInitialBytes(fileIndex, existingBytes);
-
-        if (totalBytes is null && response.Content.Headers.ContentLength is long responseLength && responseLength > 0)
-        {
-            totalBytes = resumeAccepted ? existingBytes + responseLength : responseLength;
+        long? totalBytes = remote.TotalBytes;
+        if (totalBytes is > 0)
             RegisterLegacyFileTotal(fileIndex, totalBytes.Value);
+
+        string temporaryPath = finalPath + ".tmp";
+        Logger.Info($"Legacy remote file: {fileName}; Size={(totalBytes.HasValue ? $"{totalBytes.Value:N0} bytes" : "unknown")}; Range={remote.SupportsRanges}");
+
+        AppSettings settings = AppSettingsStore.Load();
+        int workerCount = string.Equals(settings.DownloadMode, "Sequential", StringComparison.OrdinalIgnoreCase)
+            ? 1
+            : Math.Clamp(Math.Min(settings.Threads, settings.MaxHttpHandle), 1, 32);
+        long networkTransferredBytes = 0;
+        Action<long> addTransferredBytes = value => Interlocked.Add(ref networkTransferredBytes, value);
+        Func<long> getTransferredBytes = () => Interlocked.Read(ref networkTransferredBytes);
+
+        long minimumParallelSize = Math.Max(MinimumParallelDownloadSize, MinimumRangeSegmentSize * 2);
+        bool hasLegacySingleStreamPartial = File.Exists(temporaryPath) &&
+            new FileInfo(temporaryPath).Length > 0 && !File.Exists(temporaryPath + ".ranges.json");
+
+        if (remote.SupportsRanges && totalBytes is > 0 && totalBytes.Value >= minimumParallelSize &&
+            workerCount > 1 && !hasLegacySingleStreamPartial)
+        {
+            try
+            {
+                await DownloadFileByRangesAsync(url, finalPath, temporaryPath, fileName, fileIndex, fileCount,
+                    progress, remote, totalBytes.Value, workerCount, settings.SpeedLimitKbps, addTransferredBytes, getTransferredBytes, ct);
+                return;
+            }
+            catch (RangeNotSupportedException ex)
+            {
+                Logger.Warn(ex, $"Legacy server stopped honoring HTTP Range. Falling back to single-stream HTTP: {fileName}");
+                RemoteResourceInfo refreshed = await ProbeRemoteResourceAsync(url, ct);
+                var fallbackResource = new RemoteResourceInfo
+                {
+                    TotalBytes = refreshed.TotalBytes ?? remote.TotalBytes,
+                    SupportsRanges = false,
+                    ETag = refreshed.ETag,
+                    LastModified = refreshed.LastModified
+                };
+
+                await DownloadFileBySingleStreamAsync(url, finalPath, temporaryPath, fileName, fileIndex, fileCount,
+                    progress, fallbackResource, settings.SpeedLimitKbps, addTransferredBytes, getTransferredBytes, ct);
+                return;
+            }
         }
 
-        long downloaded = existingBytes;
-        long lastSampleBytes = downloaded;
-        DateTime lastSample = DateTime.UtcNow;
+        await DownloadFileBySingleStreamAsync(url, finalPath, temporaryPath, fileName, fileIndex, fileCount,
+            progress, remote, settings.SpeedLimitKbps, addTransferredBytes, getTransferredBytes, ct);
+    }
 
-        await using Stream input = await response.Content.ReadAsStreamAsync(ct);
+    private async Task DownloadFileByRangesAsync(
+        string url,
+        string finalPath,
+        string temporaryPath,
+        string fileName,
+        int fileIndex,
+        int fileCount,
+        IProgress<DownloadProgressInfo> progress,
+        RemoteResourceInfo remote,
+        long totalBytes,
+        int workerCount,
+        int speedLimitKbps,
+        Action<long> addTransferredBytes,
+        Func<long> getTransferredBytes,
+        CancellationToken ct)
+    {
+        long segmentCountLong = Math.Min(workerCount, Math.Max(1, totalBytes / MinimumRangeSegmentSize));
+        int segmentCount = (int)Math.Max(1, segmentCountLong);
+        long segmentSize = (totalBytes + segmentCount - 1) / segmentCount;
+        string statePath = temporaryPath + ".ranges.json";
+
+        RangeDownloadState? state = LoadRangeDownloadState(statePath);
+        bool stateValid = state is not null &&
+            HasReliableValidator(remote) &&
+            File.Exists(temporaryPath) &&
+            new FileInfo(temporaryPath).Length == totalBytes &&
+            string.Equals(state.Url, url, StringComparison.Ordinal) &&
+            state.TotalBytes == totalBytes &&
+            state.SegmentSize == segmentSize &&
+            state.SegmentCount == segmentCount &&
+            string.Equals(state.ETag ?? string.Empty, remote.ETag ?? string.Empty, StringComparison.Ordinal) &&
+            state.LastModified == remote.LastModified;
+
+        if (!stateValid)
+        {
+            TryDeleteFile(temporaryPath);
+            TryDeleteFile(statePath);
+            state = new RangeDownloadState
+            {
+                Url = url,
+                TotalBytes = totalBytes,
+                SegmentSize = segmentSize,
+                SegmentCount = segmentCount,
+                ETag = remote.ETag,
+                LastModified = remote.LastModified
+            };
+        }
+
+        state!.CompletedSegments ??= [];
+        state.CompletedSegments = state.CompletedSegments
+            .Where(index => index >= 0 && index < segmentCount)
+            .Distinct()
+            .OrderBy(index => index)
+            .ToList();
+
         await using var output = new FileStream(
-            finalPath, resumeAccepted ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            temporaryPath,
+            FileMode.OpenOrCreate,
+            FileAccess.ReadWrite,
+            FileShare.ReadWrite,
+            BufferSize,
+            FileOptions.Asynchronous | FileOptions.RandomAccess);
 
-        byte[] buffer = new byte[1024 * 1024];
-        while (true)
+        if (!stateValid || output.Length != totalBytes)
+        {
+            output.SetLength(0);
+            output.SetLength(totalBytes);
+        }
+
+        SaveRangeDownloadState(statePath, state);
+
+        var completedSet = new HashSet<int>(state.CompletedSegments);
+        var segmentBytes = new ConcurrentDictionary<int, long>();
+        long resumedBytes = 0;
+
+        for (int segmentIndex = 0; segmentIndex < segmentCount; segmentIndex++)
+        {
+            if (!completedSet.Contains(segmentIndex))
+                continue;
+
+            long start = segmentIndex * segmentSize;
+            long end = Math.Min(totalBytes - 1, start + segmentSize - 1);
+            long length = end - start + 1;
+            segmentBytes[segmentIndex] = length;
+            resumedBytes = SaturatingAdd(resumedBytes, length);
+        }
+
+        SetLegacyFileInitialBytes(fileIndex, resumedBytes);
+        var rateLimiter = new DownloadRateLimiter(Math.Max(0, speedLimitKbps) * 1024L);
+        object stateLock = new();
+        ReportLegacyAggregateProgress(fileName, fileIndex, fileCount, resumedBytes, totalBytes, CalculatePercent(resumedBytes, totalBytes), progress, true);
+
+        var downloadTasks = new List<Task>(segmentCount);
+        for (int segmentIndex = 0; segmentIndex < segmentCount; segmentIndex++)
+        {
+            if (completedSet.Contains(segmentIndex))
+                continue;
+
+            int currentSegmentIndex = segmentIndex;
+            long start = currentSegmentIndex * segmentSize;
+            long end = Math.Min(totalBytes - 1, start + segmentSize - 1);
+            downloadTasks.Add(DownloadRangeSegmentWithRetryAsync(
+                url, fileName, currentSegmentIndex, start, end, totalBytes,
+                remote, output, statePath, state, stateLock, segmentBytes,
+                rateLimiter, addTransferredBytes, available => ReportLegacyRangeProgress(
+                fileName, fileIndex, fileCount, available, totalBytes, getTransferredBytes(), progress, false), ct));
+        }
+
+        await Task.WhenAll(downloadTasks);
+        ct.ThrowIfCancellationRequested();
+        await output.FlushAsync(ct);
+        output.Flush(true);
+
+        long finalSize = new FileInfo(temporaryPath).Length;
+        if (finalSize != totalBytes || state.CompletedSegments.Count != segmentCount)
+        {
+            throw new DownloadException(DownloadErrorType.ProcessError,
+                $"The downloaded file is incomplete. Expected {totalBytes:N0} bytes, got {finalSize:N0} bytes.", url, fileName: fileName);
+        }
+
+        File.Move(temporaryPath, finalPath, true);
+        TryDeleteFile(statePath);
+        long actualTransferredBytes = getTransferredBytes();
+        ReportLegacyAggregateProgress(fileName, fileIndex, fileCount, totalBytes, totalBytes, 100, progress, true, actualTransferredBytes);
+        CommitLegacyFile(fileIndex, totalBytes, totalBytes, actualTransferredBytes);
+        Logger.Info($"Legacy ranged download completed: {fileName}; Bytes={totalBytes:N0}; Segments={segmentCount}; Resumed={resumedBytes:N0}");
+    }
+
+    private async Task DownloadRangeSegmentWithRetryAsync(
+        string url,
+        string fileName,
+        int segmentIndex,
+        long start,
+        long end,
+        long totalBytes,
+        RemoteResourceInfo remote,
+        FileStream output,
+        string statePath,
+        RangeDownloadState state,
+        object stateLock,
+        ConcurrentDictionary<int, long> segmentBytes,
+        DownloadRateLimiter rateLimiter,
+        Action<long> addTransferredBytes,
+        Action<long> reportAvailable,
+        CancellationToken ct)
+    {
+        long expectedLength = end - start + 1;
+        Exception? lastException = null;
+
+        for (int attempt = 1; attempt <= MaxRetryCount; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             await WaitIfPausedAsync(ct);
+            segmentBytes[segmentIndex] = 0;
+            reportAvailable(segmentBytes.Values.Sum());
 
-            int read = await input.ReadAsync(buffer, ct);
-            if (read == 0) break;
-
-            await output.WriteAsync(buffer.AsMemory(0, read), ct);
-            downloaded += read;
-
-            if (speedLimitBytesPerSecond > 0)
+            try
             {
-                double targetSeconds = (downloaded - existingBytes) / (double)speedLimitBytesPerSecond;
-                double actualSeconds = (DateTime.UtcNow - lastSample).TotalSeconds;
-                double delaySeconds = targetSeconds - actualSeconds;
-                if (delaySeconds > 0)
-                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(delaySeconds, 5)), ct);
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.Range = new RangeHeaderValue(start, end);
+                ApplyIfRangeValidator(request, remote);
+
+                using HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+
+                if (response.StatusCode != HttpStatusCode.PartialContent)
+                {
+                    if (response.StatusCode is HttpStatusCode.OK or HttpStatusCode.RequestedRangeNotSatisfiable)
+                        throw new RangeNotSupportedException("The server did not honor the requested byte range.");
+
+                    throw CreateHttpDownloadException(url, response.StatusCode);
+                }
+
+                ContentRangeHeaderValue? contentRange = response.Content.Headers.ContentRange;
+                if (contentRange is null || contentRange.From != start || contentRange.To != end || contentRange.Length != totalBytes)
+                    throw new RangeNotSupportedException($"The server returned an invalid byte range for segment {segmentIndex + 1}.");
+
+                if (response.Content.Headers.ContentLength is long contentLength && contentLength != expectedLength)
+                    throw new RangeNotSupportedException($"The server returned an unexpected size for segment {segmentIndex + 1}.");
+
+                await using Stream input = await response.Content.ReadAsStreamAsync(ct);
+                byte[] buffer = new byte[BufferSize];
+                long received = 0;
+                long position = start;
+
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await WaitIfPausedAsync(ct);
+
+                    int read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
+                    if (read == 0)
+                        break;
+
+                    if (received + read > expectedLength)
+                        throw new InvalidDataException($"Segment {segmentIndex + 1} exceeded its requested byte range.");
+
+                    await rateLimiter.WaitAsync(read, ct);
+                    await RandomAccess.WriteAsync(output.SafeFileHandle, buffer.AsMemory(0, read), position, ct);
+
+                    received += read;
+                    position += read;
+                    segmentBytes[segmentIndex] = received;
+                    addTransferredBytes(read);
+
+                    long available = segmentBytes.Values.Sum();
+                    reportAvailable(available);
+                }
+
+                if (received != expectedLength)
+                    throw new EndOfStreamException($"Segment {segmentIndex + 1} ended early. Expected {expectedLength:N0} bytes, received {received:N0} bytes.");
+
+                RandomAccess.FlushToDisk(output.SafeFileHandle);
+                lock (stateLock)
+                {
+                    if (!state.CompletedSegments.Contains(segmentIndex))
+                        state.CompletedSegments.Add(segmentIndex);
+                    state.CompletedSegments.Sort();
+                    SaveRangeDownloadState(statePath, state);
+                }
+
+                segmentBytes[segmentIndex] = expectedLength;
+                reportAvailable(segmentBytes.Values.Sum());
+                return;
             }
-
-            DateTime now = DateTime.UtcNow;
-            double elapsed = (now - lastSample).TotalSeconds;
-            if (elapsed >= 0.25)
+            catch (OperationCanceledException) { throw; }
+            catch (RangeNotSupportedException) { throw; }
+            catch (Exception ex)
             {
-                ReportLegacyAggregateProgress(fileName, fileIndex, fileCount, downloaded, totalBytes, CalculatePercent(downloaded, totalBytes), progress, false);
-                lastSample = now;
-                lastSampleBytes = downloaded;
+                lastException = ex;
+                segmentBytes[segmentIndex] = 0;
+                reportAvailable(segmentBytes.Values.Sum());
+                Logger.Warn(ex, $"Legacy range segment failed. File={fileName}; Segment={segmentIndex + 1}; Attempt={attempt}/{MaxRetryCount}");
+
+                if (attempt < MaxRetryCount)
+                    await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt - 1)), ct);
             }
         }
 
-        await output.FlushAsync(ct);
-        ct.ThrowIfCancellationRequested();
+        throw new IOException($"Failed to download segment {segmentIndex + 1} of '{fileName}'.", lastException);
+    }
 
-        if (totalBytes is > 0 && downloaded != totalBytes.Value)
-            throw new DownloadException(
-                DownloadErrorType.ProcessError, $"The downloaded file size is invalid. Expected {totalBytes.Value} bytes, got {downloaded} bytes.",
-                url, fileName: fileName);
+    private async Task DownloadFileBySingleStreamAsync(
+        string url,
+        string finalPath,
+        string temporaryPath,
+        string fileName,
+        int fileIndex,
+        int fileCount,
+        IProgress<DownloadProgressInfo> progress,
+        RemoteResourceInfo remote,
+        int speedLimitKbps,
+        Action<long> addTransferredBytes,
+        Func<long> getTransferredBytes,
+        CancellationToken ct)
+    {
+        Exception? lastException = null;
 
-        ReportLegacyAggregateProgress(fileName, fileIndex, fileCount, downloaded, totalBytes ?? downloaded, 100, progress, true);
-        CommitLegacyFile(fileIndex, downloaded, totalBytes ?? downloaded);
-        Logger.Info($"HTTP file download completed: {fileName} ({downloaded:N0} bytes)");
+        for (int attempt = 1; attempt <= MaxRetryCount; attempt++)
+        {
+            try
+            {
+                await DownloadFileBySingleStreamAttemptAsync(url, finalPath, temporaryPath, fileName, fileIndex, fileCount,
+                    progress, remote, speedLimitKbps, addTransferredBytes, getTransferredBytes, ct);
+                return;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (DownloadException ex) when (ex.HttpStatusCode is int status &&
+                status is >= 400 and < 500 && status is not 408 and not 429) { throw; }
+            catch (Exception ex)
+            {
+                lastException = ex;
+                Logger.Warn(ex, $"Legacy single-stream download failed. File={fileName}; Attempt={attempt}/{MaxRetryCount}");
+
+                if (attempt < MaxRetryCount)
+                    await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt - 1)), ct);
+            }
+        }
+
+        throw new IOException($"Failed to download '{fileName}' after {MaxRetryCount} attempts.", lastException);
+    }
+
+    private async Task DownloadFileBySingleStreamAttemptAsync(
+        string url,
+        string finalPath,
+        string temporaryPath,
+        string fileName,
+        int fileIndex,
+        int fileCount,
+        IProgress<DownloadProgressInfo> progress,
+        RemoteResourceInfo remote,
+        int speedLimitKbps,
+        Action<long> addTransferredBytes,
+        Func<long> getTransferredBytes,
+        CancellationToken ct)
+    {
+        await WaitIfPausedAsync(ct);
+        TryDeleteFile(temporaryPath + ".ranges.json");
+
+        long existingBytes = remote.SupportsRanges && HasReliableValidator(remote) && File.Exists(temporaryPath)
+            ? new FileInfo(temporaryPath).Length
+            : 0;
+
+        if (!remote.SupportsRanges || existingBytes < 0 || remote.TotalBytes is > 0 && existingBytes >= remote.TotalBytes.Value)
+        {
+            if (existingBytes > 0 || File.Exists(temporaryPath))
+                TryDeleteFile(temporaryPath);
+            existingBytes = 0;
+        }
+
+        SetLegacyFileInitialBytes(fileIndex, existingBytes);
+        ReportLegacyAggregateProgress(fileName, fileIndex, fileCount, existingBytes, remote.TotalBytes, CalculatePercent(existingBytes, remote.TotalBytes), progress, true);
+
+        HttpResponseMessage response;
+        using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+        {
+            if (existingBytes > 0)
+            {
+                request.Headers.Range = new RangeHeaderValue(existingBytes, null);
+                ApplyIfRangeValidator(request, remote);
+            }
+
+            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        }
+
+        ContentRangeHeaderValue? resumeRange = response.Content.Headers.ContentRange;
+        bool resumeAccepted = existingBytes > 0 &&
+            response.StatusCode == HttpStatusCode.PartialContent &&
+            resumeRange?.From == existingBytes &&
+            resumeRange.To.HasValue &&
+            resumeRange.Length is > 0 &&
+            resumeRange.To.Value == resumeRange.Length.Value - 1 &&
+            (remote.TotalBytes is null || resumeRange.Length == remote.TotalBytes);
+
+        bool mustRestartFromBeginning = response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable ||
+            response.StatusCode == HttpStatusCode.PartialContent && !resumeAccepted;
+        if (mustRestartFromBeginning)
+        {
+            response.Dispose();
+            using var restartRequest = new HttpRequestMessage(HttpMethod.Get, url);
+            response = await _http.SendAsync(restartRequest, HttpCompletionOption.ResponseHeadersRead, ct);
+        }
+
+        using (response)
+        {
+            if (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.PartialContent)
+                throw CreateHttpDownloadException(url, response.StatusCode);
+
+            if (!resumeAccepted && existingBytes > 0)
+            {
+                existingBytes = 0;
+                SetLegacyFileInitialBytes(fileIndex, 0);
+            }
+
+            long? totalBytes = response.Content.Headers.ContentRange?.Length ?? remote.TotalBytes;
+            if (!resumeAccepted && response.StatusCode == HttpStatusCode.OK &&
+                response.Content.Headers.ContentLength is long fullContentLength)
+            {
+                totalBytes = fullContentLength;
+            }
+            else if (totalBytes is null && response.Content.Headers.ContentLength is long contentLength)
+            {
+                totalBytes = resumeAccepted ? existingBytes + contentLength : contentLength;
+            }
+
+            if (totalBytes is > 0)
+                RegisterLegacyFileTotal(fileIndex, totalBytes.Value);
+
+            await using Stream input = await response.Content.ReadAsStreamAsync(ct);
+            await using var output = new FileStream(temporaryPath, resumeAccepted ? FileMode.Append : FileMode.Create,
+                FileAccess.Write, FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+            var rateLimiter = new DownloadRateLimiter(Math.Max(0, speedLimitKbps) * 1024L);
+            byte[] buffer = new byte[BufferSize];
+            long downloaded = existingBytes;
+
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                await WaitIfPausedAsync(ct);
+
+                int read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
+                if (read == 0)
+                    break;
+
+                await rateLimiter.WaitAsync(read, ct);
+                await output.WriteAsync(buffer.AsMemory(0, read), ct);
+                downloaded += read;
+                addTransferredBytes(read);
+
+                ReportLegacyRangeProgress(fileName, fileIndex, fileCount, downloaded, totalBytes, getTransferredBytes(), progress, false);
+            }
+
+            await output.FlushAsync(ct);
+            ct.ThrowIfCancellationRequested();
+
+            if (totalBytes is > 0 && downloaded != totalBytes.Value)
+            {
+                throw new DownloadException(DownloadErrorType.ProcessError,
+                    $"The downloaded file size is invalid. Expected {totalBytes.Value:N0} bytes, got {downloaded:N0} bytes.", url, fileName: fileName);
+            }
+
+            File.Move(temporaryPath, finalPath, true);
+            long transferred = getTransferredBytes();
+            ReportLegacyAggregateProgress(fileName, fileIndex, fileCount, downloaded, totalBytes ?? downloaded, 100, progress, true, transferred);
+            CommitLegacyFile(fileIndex, downloaded, totalBytes ?? downloaded, transferred);
+            Logger.Info($"Legacy single-stream download completed: {fileName}; Bytes={downloaded:N0}; RangeResume={resumeAccepted}");
+        }
+    }
+
+    private void ReportLegacyRangeProgress(
+        string fileName,
+        int fileIndex,
+        int fileCount,
+        long availableBytes,
+        long? totalBytes,
+        long transferredBytes,
+        IProgress<DownloadProgressInfo> progress,
+        bool force)
+    {
+        long now = Environment.TickCount64;
+        long previous = Interlocked.Read(ref _lastRangeProgressTick);
+        if (!force && now - previous < 250)
+            return;
+
+        if (Interlocked.CompareExchange(ref _lastRangeProgressTick, now, previous) != previous && !force)
+            return;
+
+        ReportLegacyAggregateProgress(fileName, fileIndex, fileCount, availableBytes, totalBytes, CalculatePercent(availableBytes, totalBytes), progress, force, transferredBytes);
+    }
+
+    private static void ApplyIfRangeValidator(HttpRequestMessage request, RemoteResourceInfo remote)
+    {
+        if (!string.IsNullOrWhiteSpace(remote.ETag) &&
+            EntityTagHeaderValue.TryParse(remote.ETag, out EntityTagHeaderValue? entityTag) &&
+            entityTag is not null && !entityTag.IsWeak)
+        {
+            request.Headers.IfRange = new RangeConditionHeaderValue(entityTag);
+        }
+        else if (remote.LastModified.HasValue)
+        {
+            request.Headers.IfRange = new RangeConditionHeaderValue(remote.LastModified.Value);
+        }
+    }
+
+    private static bool HasReliableValidator(RemoteResourceInfo remote)
+    {
+        if (remote.LastModified.HasValue)
+            return true;
+
+        return !string.IsNullOrWhiteSpace(remote.ETag) &&
+            EntityTagHeaderValue.TryParse(remote.ETag, out EntityTagHeaderValue? entityTag) &&
+            entityTag is not null && !entityTag.IsWeak;
+    }
+
+    private static RangeDownloadState? LoadRangeDownloadState(string statePath)
+    {
+        if (!File.Exists(statePath))
+            return null;
+
+        try
+        {
+            string json = File.ReadAllText(statePath);
+            return JsonSerializer.Deserialize<RangeDownloadState>(json, RangeStateJsonOptions);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn(ex, $"Unable to read range download state: {statePath}");
+            return null;
+        }
+    }
+
+    private static void SaveRangeDownloadState(string statePath, RangeDownloadState state)
+    {
+        string temporaryStatePath = statePath + ".tmp";
+        string json = JsonSerializer.Serialize(state, RangeStateJsonOptions);
+        File.WriteAllText(temporaryStatePath, json);
+        File.Move(temporaryStatePath, statePath, true);
     }
 
     private void ResetAggregateLegacyMetrics()
@@ -443,58 +960,9 @@ public sealed class DownloadService : IDisposable
             _legacyCompletedTransferredBytes = 0;
             _legacyKnownTotalBytes = 0;
             _legacyAllTotalsKnown = false;
+            _legacyExpectedFileCount = 0;
             _transferMetrics.Reset(0);
-        }
-    }
-
-    private async Task PrepareLegacyAggregateTotalsAsync(IReadOnlyList<string> urls, string destFolder, CancellationToken ct)
-    {
-        bool allKnown = true;
-        long knownTotal = 0;
-
-        for (int i = 0; i < urls.Count; i++)
-        {
-            ct.ThrowIfCancellationRequested();
-
-            string fileName = GetFileName(urls[i]);
-            string finalPath = Path.Combine(destFolder, fileName);
-            long? total = null;
-
-            if (File.Exists(finalPath) && !File.Exists(finalPath + ".aria2"))
-            {
-                long existingSize = new FileInfo(finalPath).Length;
-                total = existingSize;
-            }
-            else
-            {
-                total = await TryGetRemoteLengthAsync(urls[i], ct);
-            }
-
-            lock (_aggregateLock)
-            {
-                int index = i + 1;
-                _legacyFileTotalBytes[index] = total.GetValueOrDefault(0);
-            }
-
-            if (total is > 0)
-            {
-                try
-                {
-                    knownTotal = checked(knownTotal + total.Value);
-                }
-                catch (OverflowException)
-                {
-                    knownTotal = long.MaxValue;
-                }
-            }
-            else { allKnown = false; }
-        }
-
-        lock (_aggregateLock)
-        {
-            _legacyKnownTotalBytes = knownTotal;
-            _legacyAllTotalsKnown = allKnown && urls.Count > 0;
-            _transferMetrics.SetTotalBytes(_legacyAllTotalsKnown ? _legacyKnownTotalBytes : 0);
+            _lastRangeProgressTick = 0;
         }
     }
 
@@ -512,16 +980,14 @@ public sealed class DownloadService : IDisposable
             if (oldTotal > 0)
                 _legacyKnownTotalBytes = Math.Max(0, _legacyKnownTotalBytes - oldTotal);
 
-            try
-            {
-                _legacyKnownTotalBytes = checked(_legacyKnownTotalBytes + totalBytes);
-            }
-            catch (OverflowException)
-            {
-                _legacyKnownTotalBytes = long.MaxValue;
-            }
-
+            _legacyKnownTotalBytes = SaturatingAdd(_legacyKnownTotalBytes, totalBytes);
             _legacyFileTotalBytes[fileIndex] = totalBytes;
+            if (_legacyExpectedFileCount > 0 &&
+                _legacyFileTotalBytes.Count == _legacyExpectedFileCount &&
+                _legacyFileTotalBytes.Values.All(total => total > 0))
+            {
+                _legacyAllTotalsKnown = true;
+            }
             _transferMetrics.SetTotalBytes(_legacyAllTotalsKnown ? _legacyKnownTotalBytes : 0);
         }
     }
@@ -542,31 +1008,20 @@ public sealed class DownloadService : IDisposable
             _legacyFileInitialBytes[fileIndex] = Math.Max(0, initialBytes);
     }
 
-    private void CommitLegacyFile(int fileIndex, long availableBytes, long totalBytes)
+    private void CommitLegacyFile(
+        int fileIndex,
+        long availableBytes,
+        long totalBytes,
+        long? networkTransferredBytes = null)
     {
         lock (_aggregateLock)
         {
             long available = Math.Max(0, availableBytes);
             long initial = _legacyFileInitialBytes.GetValueOrDefault(fileIndex);
-            long networkTransferred = Math.Max(0, available - initial);
+            long networkTransferred = Math.Max(0, networkTransferredBytes ?? (available - initial));
 
-            try
-            {
-                _legacyCompletedAvailableBytes = checked(_legacyCompletedAvailableBytes + available);
-            }
-            catch (OverflowException)
-            {
-                _legacyCompletedAvailableBytes = long.MaxValue;
-            }
-
-            try
-            {
-                _legacyCompletedTransferredBytes = checked(_legacyCompletedTransferredBytes + networkTransferred);
-            }
-            catch (OverflowException)
-            {
-                _legacyCompletedTransferredBytes = long.MaxValue;
-            }
+            _legacyCompletedAvailableBytes = SaturatingAdd(_legacyCompletedAvailableBytes, available);
+            _legacyCompletedTransferredBytes = SaturatingAdd(_legacyCompletedTransferredBytes, networkTransferred);
 
             if (totalBytes > 0)
                 RegisterLegacyFileTotal(fileIndex, totalBytes);
@@ -576,14 +1031,18 @@ public sealed class DownloadService : IDisposable
     }
 
     private void ReportLegacyAggregateProgress(
-        string fileName, int fileIndex, int fileCount, long currentFileAvailableBytes, long? currentFileTotalBytes,
-        double? currentFilePercent, IProgress<DownloadProgressInfo> progress, bool force,
-        long? reportedSpeedBytesPerSecond = null, TimeSpan? reportedEta = null)
+        string fileName,
+        int fileIndex,
+        int fileCount,
+        long currentFileAvailableBytes,
+        long? currentFileTotalBytes,
+        double? currentFilePercent,
+        IProgress<DownloadProgressInfo> progress,
+        bool force,
+        long? currentTransferredBytes = null)
     {
         UnifiedTransferMetricsSnapshot metrics;
-        long aggregateAvailable;
         long aggregateTotal;
-        bool allTotalsKnown;
         long currentInitialBytes;
 
         lock (_aggregateLock)
@@ -593,54 +1052,93 @@ public sealed class DownloadService : IDisposable
 
             currentInitialBytes = _legacyFileInitialBytes.GetValueOrDefault(fileIndex);
             long currentAvailable = Math.Max(0, currentFileAvailableBytes);
-            long currentTransferred = Math.Max(0, currentAvailable - currentInitialBytes);
-
-            aggregateAvailable = SaturatingAdd(_legacyCompletedAvailableBytes, currentAvailable);
+            long currentTransferred = Math.Max(0, currentTransferredBytes ?? (currentAvailable - currentInitialBytes));
+            long aggregateAvailable = SaturatingAdd(_legacyCompletedAvailableBytes, currentAvailable);
             long aggregateTransferred = SaturatingAdd(_legacyCompletedTransferredBytes, currentTransferred);
-            allTotalsKnown = _legacyAllTotalsKnown && _legacyKnownTotalBytes > 0;
-            aggregateTotal = allTotalsKnown ? _legacyKnownTotalBytes : 0;
+            aggregateTotal = _legacyAllTotalsKnown && _legacyKnownTotalBytes > 0 ? _legacyKnownTotalBytes : 0;
 
             _transferMetrics.SetTotalBytes(aggregateTotal);
             metrics = _transferMetrics.Update(aggregateAvailable, aggregateTransferred, force);
         }
 
-        double? aggregatePercent = aggregateTotal > 0
+        bool aggregateTotalKnown = aggregateTotal > 0;
+        bool currentFileTotalKnown = currentFileTotalBytes is > 0;
+        long displayedBytes = aggregateTotalKnown
+            ? metrics.AvailableBytes
+            : currentFileTotalKnown
+                ? Math.Max(0, currentFileAvailableBytes)
+                : metrics.AvailableBytes;
+        long? displayedTotal = aggregateTotalKnown
+            ? aggregateTotal
+            : currentFileTotalKnown
+                ? currentFileTotalBytes
+                : null;
+        double? displayedPercent = aggregateTotalKnown
             ? Math.Clamp(metrics.AvailableBytes * 100d / aggregateTotal, 0, 100)
-            : currentFilePercent;
+            : currentFileTotalKnown
+                ? currentFilePercent ?? CalculatePercent(currentFileAvailableBytes, currentFileTotalBytes)
+                : null;
 
-        long sampledSpeed = (long)Math.Clamp(metrics.SpeedBytesPerSecond, 0, long.MaxValue);
-        long effectiveSpeed = reportedSpeedBytesPerSecond is > 0
-            ? reportedSpeedBytesPerSecond.Value
-            : sampledSpeed;
-
-        TimeSpan? effectiveEta = reportedSpeedBytesPerSecond is > 0
-            ? reportedEta
-            : metrics.Eta;
-
-        long remainingForEta = metrics.RemainingBytes;
-        if (remainingForEta <= 0 && currentFileTotalBytes is > 0)
+        long effectiveSpeed = (long)Math.Clamp(metrics.SpeedBytesPerSecond, 0, long.MaxValue);
+        TimeSpan? effectiveEta = metrics.Eta;
+        if (!aggregateTotalKnown && currentFileTotalKnown)
         {
-            remainingForEta = Math.Max(0, currentFileTotalBytes.Value - Math.Max(0, currentFileAvailableBytes));
-        }
-
-        if (!effectiveEta.HasValue && effectiveSpeed > 0 && remainingForEta > 0)
-        {
-            double etaSeconds = remainingForEta / (double)effectiveSpeed;
-            if (double.IsFinite(etaSeconds) && etaSeconds >= 0 && etaSeconds <= TimeSpan.MaxValue.TotalSeconds)
-                effectiveEta = TimeSpan.FromSeconds(etaSeconds);
+            long remainingBytes = Math.Max(0, currentFileTotalBytes.GetValueOrDefault() - currentFileAvailableBytes);
+            effectiveEta = CalculateEtaFromSpeed(remainingBytes, metrics.SpeedBytesPerSecond);
         }
 
         progress.Report(new DownloadProgressInfo
         {
-            BytesReceived = metrics.AvailableBytes,
-            TotalBytes = aggregateTotal > 0 ? aggregateTotal : currentFileTotalBytes,
-            Percent = aggregatePercent,
+            BytesReceived = displayedBytes,
+            TotalBytes = displayedTotal,
+            Percent = displayedPercent,
             SpeedBytesPerSecond = effectiveSpeed,
             Eta = effectiveEta,
             FileName = fileName,
             FileIndex = fileIndex,
             FileCount = fileCount
         });
+    }
+
+    private static DownloadException CreateHttpDownloadException(string url, HttpStatusCode statusCode)
+    {
+        int status = (int)statusCode;
+        return status switch
+        {
+            401 => new DownloadException(DownloadErrorType.Unauthorized, $"The download server requires authorization (HTTP {status}).", url, httpStatusCode: status),
+            403 => new DownloadException(DownloadErrorType.Forbidden, $"Access to the requested file was denied (HTTP {status}).", url, httpStatusCode: status),
+            404 => new DownloadException(DownloadErrorType.NotFound, $"The requested file was not found (HTTP {status}).", url, httpStatusCode: status),
+            408 => new DownloadException(DownloadErrorType.Timeout, $"The download server timed out the request (HTTP {status}).", url, httpStatusCode: status),
+            429 => new DownloadException(DownloadErrorType.RateLimited, $"The download server is rate limiting requests (HTTP {status}).", url, httpStatusCode: status),
+            >= 500 and <= 599 => new DownloadException(DownloadErrorType.ServerError, $"The download server returned an error (HTTP {status}).", url, httpStatusCode: status),
+            _ => new DownloadException(DownloadErrorType.Unknown, $"The download server returned HTTP {status}.", url, httpStatusCode: status)
+        };
+    }
+
+    private static TimeSpan? CalculateEtaFromSpeed(long remainingBytes, double speedBytesPerSecond)
+    {
+        if (remainingBytes <= 0)
+            return TimeSpan.Zero;
+
+        if (!double.IsFinite(speedBytesPerSecond) || speedBytesPerSecond <= 0)
+            return null;
+
+        double etaSeconds = remainingBytes / speedBytesPerSecond;
+        if (!double.IsFinite(etaSeconds) || etaSeconds < 0)
+            return null;
+
+        if (etaSeconds >= TimeSpan.MaxValue.TotalSeconds)
+            return TimeSpan.MaxValue;
+
+        return TimeSpan.FromSeconds(etaSeconds);
+    }
+
+    private static double? CalculatePercent(long bytesReceived, long? totalBytes)
+    {
+        if (totalBytes is not > 0)
+            return null;
+
+        return Math.Clamp(bytesReceived * 100d / totalBytes.Value, 0, 100);
     }
 
     private static long SaturatingAdd(long left, long right)
@@ -654,293 +1152,50 @@ public sealed class DownloadService : IDisposable
         return left + right;
     }
 
-    private async Task TryValidateRemoteResourceAsync(string url, CancellationToken ct)
-    {
-        ThrowIfDisposed();
-
-        try
-        {
-            using var headRequest = new HttpRequestMessage(HttpMethod.Head, url);
-            using HttpResponseMessage response = await _http.SendAsync(
-                headRequest, HttpCompletionOption.ResponseHeadersRead, ct);
-
-            if (response.IsSuccessStatusCode)
-            {
-                Logger.Debug($"HEAD validation succeeded: {url}");
-                return;
-            }
-
-            if (response.StatusCode == HttpStatusCode.MethodNotAllowed)
-            {
-                Logger.Debug($"HEAD not supported, attempting range validation: {url}");
-                await TryRangeValidationAsync(url, ct);
-                return;
-            }
-
-            DownloadException exception = CreateHttpDownloadException(url, response.StatusCode);
-            Logger.Error(exception, $"HEAD validation failed: {url}");
-            throw exception;
-        }
-        catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
-        {
-            Logger.Warn(ex, $"HEAD validation timed out. Continuing to aria2c: {url}");
-        }
-        catch (HttpRequestException ex)
-        {
-            Logger.Warn(ex, $"HEAD validation encountered a network error. Continuing to aria2c: {url}");
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (DownloadException) { throw; }
-        catch (Exception ex)
-        {
-            Logger.Warn(ex, $"HEAD validation failed unexpectedly. Continuing to aria2c: {url}");
-        }
-    }
-
-    private async Task TryRangeValidationAsync(string url, CancellationToken ct)
-    {
-        try
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.Range = new RangeHeaderValue(0, 0);
-
-            using HttpResponseMessage response = await _http.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead, ct);
-
-            if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.PartialContent)
-            {
-                Logger.Debug($"Range validation succeeded: {url}");
-                return;
-            }
-
-            DownloadException exception = CreateHttpDownloadException(url, response.StatusCode);
-            Logger.Error(exception, $"Range validation failed: {url}");
-            throw exception;
-        }
-        catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
-        {
-            Logger.Warn(ex, $"Range validation timed out. Continuing to aria2c: {url}");
-        }
-        catch (HttpRequestException ex)
-        {
-            Logger.Warn(ex, $"Range validation encountered a network error. Continuing to aria2c: {url}");
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (DownloadException) { throw; }
-        catch (Exception ex)
-        {
-            Logger.Warn(ex, $"Range validation failed unexpectedly. Continuing to aria2c: {url}");
-        }
-    }
-
-    private static DownloadException CreateHttpDownloadException(string url, HttpStatusCode statusCode)
-    {
-        int status = (int)statusCode;
-        return status switch
-        {
-            401 => new DownloadException(
-                DownloadErrorType.Unauthorized,
-                $"The download server requires authorization (HTTP {status}).",
-                url, httpStatusCode: status),
-
-            403 => new DownloadException(
-                DownloadErrorType.Forbidden,
-                $"Access to the requested file was denied (HTTP {status}).",
-                url, httpStatusCode: status),
-
-            404 => new DownloadException(
-                DownloadErrorType.NotFound,
-                $"The requested file was not found (HTTP {status}).",
-                url, httpStatusCode: status),
-
-            408 => new DownloadException(
-                DownloadErrorType.Timeout,
-                $"The download server timed out the request (HTTP {status}).",
-                url, httpStatusCode: status),
-
-            429 => new DownloadException(
-                DownloadErrorType.RateLimited,
-                $"The download server is rate limiting requests (HTTP {status}).",
-                url, httpStatusCode: status),
-
-            >= 500 and <= 599 => new DownloadException(
-                DownloadErrorType.ServerError,
-                $"The download server returned an error (HTTP {status}).",
-                url, httpStatusCode: status),
-
-            _ => new DownloadException(
-                DownloadErrorType.Unknown,
-                $"The download server returned HTTP {status}.",
-                url, httpStatusCode: status)
-        };
-    }
-
-    private static DownloadException BuildDownloadException(
-        int exitCode, string? lastOutput, string url, string fileName)
-    {
-        Match? statusMatch = string.IsNullOrWhiteSpace(lastOutput)
-            ? null : HttpStatusRegex.Match(lastOutput);
-
-        if (statusMatch?.Success == true &&
-            int.TryParse(statusMatch.Groups["status"].Value, out int status))
-        {
-            return CreateHttpDownloadException(url, (HttpStatusCode)status);
-        }
-
-        if (exitCode == 2)
-        {
-            return new DownloadException(
-                DownloadErrorType.Timeout, "The download server or network connection timed out.",
-                url, fileName: fileName, processExitCode: exitCode);
-        }
-
-        if (exitCode == 6)
-        {
-            return new DownloadException(
-                DownloadErrorType.NetworkError, "A network error occurred while downloading the file.",
-                url, fileName: fileName, processExitCode: exitCode);
-        }
-
-        if (exitCode == 3 || exitCode == 4)
-        {
-            return new DownloadException(
-                DownloadErrorType.NotFound, "The requested file could not be found on the download server.",
-                url, fileName: fileName, processExitCode: exitCode);
-        }
-
-        if (exitCode == 8)
-        {
-            return new DownloadException(
-                DownloadErrorType.ProcessError, "The server does not support resuming this download.",
-                url, fileName: fileName, processExitCode: exitCode);
-        }
-
-        if (string.IsNullOrWhiteSpace(lastOutput))
-        {
-            return new DownloadException(
-                DownloadErrorType.ProcessError, $"The download process failed with exit code {exitCode}.",
-                url, fileName: fileName, processExitCode: exitCode);
-        }
-
-        return new DownloadException(
-            DownloadErrorType.ProcessError, $"The download process failed with exit code {exitCode}. Last output: {lastOutput}",
-            url, fileName: fileName, processExitCode: exitCode);
-    }
-
-    private static double? CalculatePercent(long bytesReceived, long? totalBytes)
-    {
-        if (totalBytes is not > 0)
-            return null;
-
-        return Math.Clamp(bytesReceived * 100d / totalBytes.Value, 0, 100);
-    }
-
-    private async Task<long?> TryGetRemoteLengthAsync(string url, CancellationToken ct)
-    {
-        ThrowIfDisposed();
-
-        try
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Head, url);
-            using HttpResponseMessage response = await _http.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead, ct);
-
-            if (response.IsSuccessStatusCode &&
-                response.Content.Headers.ContentLength is long length)
-            {
-                return length;
-            }
-        }
-        catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
-        {
-            Logger.Warn(ex, $"Remote size HEAD request timed out: {url}");
-        }
-        catch (HttpRequestException ex)
-        {
-            Logger.Debug(ex, $"Unable to retrieve remote size through HEAD: {url}");
-        }
-        catch (OperationCanceledException)
-        {
-            if (ct.IsCancellationRequested) throw;
-        }
-        catch (Exception ex)
-        {
-            Logger.Debug(ex, $"Unexpected error retrieving remote size through HEAD: {url}");
-        }
-
-        try
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.Range = new RangeHeaderValue(0, 0);
-
-            using HttpResponseMessage response = await _http.SendAsync(
-                request, HttpCompletionOption.ResponseHeadersRead, ct);
-
-            if (response.Content.Headers.ContentRange?.Length is long rangeLength)
-                return rangeLength;
-
-            if (response.Content.Headers.ContentLength is long length)
-                return length;
-        }
-        catch (TaskCanceledException ex) when (!ct.IsCancellationRequested)
-        {
-            Logger.Warn(ex, $"Remote size range request timed out: {url}");
-        }
-        catch (HttpRequestException ex)
-        {
-            Logger.Debug(ex, $"Unable to retrieve remote size through range request: {url}");
-        }
-        catch (OperationCanceledException)
-        {
-            if (ct.IsCancellationRequested)
-                throw;
-        }
-        catch (Exception ex)
-        {
-            Logger.Debug(ex, $"Unexpected error retrieving remote size through range request: {url}");
-        }
-
-        return null;
-    }
-
     private async Task WaitIfPausedAsync(CancellationToken ct)
     {
-        Task task;
-
-        lock (_stateLock)
+        while (true)
         {
-            if (!_isPaused) return;
-            task = _resumeSource.Task;
-        }
+            ct.ThrowIfCancellationRequested();
+            Task waitTask;
 
-        await task.WaitAsync(ct);
+            lock (_stateLock)
+            {
+                if (!_isPaused)
+                    return;
+                waitTask = _resumeSource.Task;
+            }
+
+            await waitTask.WaitAsync(ct);
+        }
     }
 
     private static string GetFileName(string url)
     {
-        if (!Uri.TryCreate(
-                url, UriKind.Absolute, out Uri? uri))
-        {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
             throw new DownloadException(DownloadErrorType.InvalidUrl, "The download URL is invalid.", url);
-        }
 
         string fileName = Path.GetFileName(uri.LocalPath);
-
         if (string.IsNullOrWhiteSpace(fileName))
-        {
             throw new DownloadException(DownloadErrorType.InvalidUrl, "Could not determine the file name from the download URL.", url);
-        }
 
         return fileName;
     }
 
     private static TaskCompletionSource<bool> CreateCompletedSource()
     {
-        var source = new TaskCompletionSource<bool>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-
+        var source = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         source.TrySetResult(true);
         return source;
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        if (!File.Exists(path))
+            return;
+
+        try { File.Delete(path); }
+        catch (Exception ex) { Logger.Warn(ex, $"Unable to delete temporary download file: {path}"); }
     }
 
     private void ThrowIfDisposed()
@@ -951,10 +1206,14 @@ public sealed class DownloadService : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
+        if (_disposed)
+            return;
 
         _disposed = true;
         Logger.Info("Legacy DownloadService disposing.");
+
+        try { _activeCancellationSource?.Cancel(); }
+        catch {}
 
         try { _http.Dispose(); }
         catch (Exception ex)
@@ -969,5 +1228,55 @@ public sealed class DownloadService : IDisposable
         }
 
         Logger.Info("Legacy DownloadService disposed.");
+    }
+
+    private sealed class RangeNotSupportedException(string message) : Exception(message)
+    {
+    }
+
+    private sealed class RemoteResourceInfo
+    {
+        public long? TotalBytes { get; init; }
+        public bool SupportsRanges { get; init; }
+        public string? ETag { get; init; }
+        public DateTimeOffset? LastModified { get; init; }
+    }
+
+    private sealed class RangeDownloadState
+    {
+        public string Url { get; set; } = string.Empty;
+        public long TotalBytes { get; set; }
+        public long SegmentSize { get; set; }
+        public int SegmentCount { get; set; }
+        public string? ETag { get; set; }
+        public DateTimeOffset? LastModified { get; set; }
+        public List<int> CompletedSegments { get; set; } = [];
+    }
+
+    private sealed class DownloadRateLimiter(long limitBytesPerSecond)
+    {
+        private readonly long _limitBytesPerSecond = Math.Max(0, limitBytesPerSecond);
+        private readonly long _startTimestamp = Stopwatch.GetTimestamp();
+        private long _scheduledBytes;
+
+        public async ValueTask WaitAsync(int bytes, CancellationToken ct)
+        {
+            if (_limitBytesPerSecond <= 0 || bytes <= 0)
+                return;
+
+            long totalBytes = Interlocked.Add(ref _scheduledBytes, bytes);
+            double targetSeconds = totalBytes / (double)_limitBytesPerSecond;
+
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                double elapsedSeconds = Stopwatch.GetElapsedTime(_startTimestamp).TotalSeconds;
+                double delaySeconds = targetSeconds - elapsedSeconds;
+                if (delaySeconds <= 0)
+                    return;
+
+                await Task.Delay(TimeSpan.FromSeconds(Math.Min(delaySeconds, 1)), ct);
+            }
+        }
     }
 }

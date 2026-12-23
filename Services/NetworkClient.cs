@@ -23,40 +23,6 @@ internal static class NetworkClient
         return handler;
     }
 
-    public static void AddAria2cProxyArguments(List<string> arguments, AppSettings settings, string url)
-    {
-        string mode = settings.ProxyMode?.Trim() ?? "System";
-
-        if (string.Equals(mode, "Direct", StringComparison.OrdinalIgnoreCase))
-        {
-            arguments.Add("--all-proxy=");
-            return;
-        }
-
-        if (string.Equals(mode, "Custom", StringComparison.OrdinalIgnoreCase) &&
-            !string.IsNullOrWhiteSpace(settings.ProxyHost))
-        {
-            arguments.Add($"--all-proxy={BuildProxyUri(settings.ProxyHost, settings.ProxyPort)}");
-            return;
-        }
-
-        try
-        {
-            IWebProxy? proxy = WebRequest.DefaultWebProxy;
-            if (proxy is null)
-                return;
-
-            Uri target = new(url);
-            Uri? resolved = proxy.GetProxy(target);
-            if (resolved is not null && resolved != target &&
-                !string.Equals(resolved.Host, target.Host, StringComparison.OrdinalIgnoreCase))
-            {
-                arguments.Add($"--all-proxy={resolved.AbsoluteUri.TrimEnd('/')}");
-            }
-        }
-        catch {}
-    }
-
     private static string BuildProxyUri(string host, int port)
     {
         string normalizedHost = host.Trim();

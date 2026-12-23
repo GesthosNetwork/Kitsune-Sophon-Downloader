@@ -52,6 +52,7 @@ internal sealed class DownloadHistoryStore
             EnsureColumn(connection, "legacy_explorer_archives_json", "TEXT NULL");
             EnsureColumn(connection, "legacy_explorer_selected_paths", "TEXT NOT NULL DEFAULT ''");
             EnsureColumn(connection, "sophon_selected_file_paths", "TEXT NOT NULL DEFAULT ''");
+            EnsureColumn(connection, "delete_chunks_after_extraction", "INTEGER NOT NULL DEFAULT 0");
         }
         catch (Exception ex)
         {
@@ -70,6 +71,7 @@ internal sealed class DownloadHistoryStore
             SELECT type, title, destination_directory, legacy_urls,
                    game_id, game_display_name, game_region, version, channel,
                    selected_category_ids, selected_content_names, patch_from_version,
+                   delete_chunks_after_extraction,
                    legacy_explorer_archives_json, legacy_explorer_selected_paths,
                    sophon_selected_file_paths, state, status_message
             FROM download_history
@@ -94,11 +96,12 @@ internal sealed class DownloadHistoryStore
                 SelectedCategoryIds = ReadStringList(reader.GetString(9)),
                 SelectedContentNames = ReadStringList(reader.GetString(10)),
                 PatchFromVersion = ReadNullableString(reader, 11),
-                LegacyExplorerArchivesJson = ReadNullableString(reader, 12),
-                LegacyExplorerSelectedPaths = ReadStringList(reader.GetString(13)),
-                SophonSelectedFilePaths = ReadStringList(reader.GetString(14)),
-                State = reader.GetInt32(15),
-                StatusMessage = ReadNullableString(reader, 16)
+                DeleteChunksAfterExtraction = reader.GetInt32(12) != 0,
+                LegacyExplorerArchivesJson = ReadNullableString(reader, 13),
+                LegacyExplorerSelectedPaths = ReadStringList(reader.GetString(14)),
+                SophonSelectedFilePaths = ReadStringList(reader.GetString(15)),
+                State = reader.GetInt32(16),
+                StatusMessage = ReadNullableString(reader, 17)
             });
         }
 
@@ -150,7 +153,7 @@ internal sealed class DownloadHistoryStore
             (
                 $type, $title, $destination_directory, $legacy_urls,
                 $game_id, $game_display_name, $game_region, $version, $channel,
-                0, $selected_category_ids,
+                $delete_chunks_after_extraction, $selected_category_ids,
                 $selected_content_names, $patch_from_version,
                 $legacy_explorer_archives_json, $legacy_explorer_selected_paths,
                 $sophon_selected_file_paths, $state, $status_message
@@ -166,6 +169,7 @@ internal sealed class DownloadHistoryStore
         AddParameter(command, "$game_region", entry.GameRegion);
         AddParameter(command, "$version", entry.Version);
         AddParameter(command, "$channel", entry.Channel);
+        AddParameter(command, "$delete_chunks_after_extraction", entry.DeleteChunksAfterExtraction ? 1 : 0);
         AddParameter(command, "$selected_category_ids", WriteStringList(entry.SelectedCategoryIds));
         AddParameter(command, "$selected_content_names", WriteStringList(entry.SelectedContentNames));
         AddParameter(command, "$patch_from_version", entry.PatchFromVersion);
@@ -218,6 +222,7 @@ internal sealed class DownloadHistoryEntry
     public string? GameRegion { get; init; }
     public string? Version { get; init; }
     public string? Channel { get; init; }
+    public bool DeleteChunksAfterExtraction { get; init; }
     public List<string> SelectedCategoryIds { get; init; } = [];
     public List<string> SelectedContentNames { get; init; } = [];
     public string? PatchFromVersion { get; init; }
